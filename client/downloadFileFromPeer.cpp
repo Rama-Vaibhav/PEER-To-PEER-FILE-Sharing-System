@@ -28,6 +28,7 @@ struct TrackerFileInfo {
     vector<set<string>> chunkToPeers;  // chunk index -> set of peerId ("ip:port")
     map<string, set<int>> peerToChunks; // peerId -> set of chunk indices
     string fileShaHex;
+    vector<string> pieceShaHex;
     string uploaderId;
     string fileSignature;
     string uploaderPubKey;
@@ -80,6 +81,15 @@ bool parseTrackerFileInfoResponse(const string &trackerResponse, TrackerFileInfo
             parsedFileInfo.chunkToPeers.assign(parsedFileInfo.numChunks, set<string>());
             foundFileInfoHeader = true;
         } 
+        else if (tag == "PIECE") {
+            int idx = -1;
+            string hex;
+            ls >> idx >> hex;
+            if (idx >= 0) {
+                if ((int)parsedFileInfo.pieceShaHex.size() <= idx) parsedFileInfo.pieceShaHex.resize(idx + 1);
+                parsedFileInfo.pieceShaHex[idx] = hex;
+            }
+        }
         else if (tag == "UPLOADER_PUBKEY") {
             string pubkeyHex;
             ls >> pubkeyHex;
@@ -125,8 +135,6 @@ int isPeerOnline(const string &userId) {
     if (n1 <= 0) return -1;
     buffer[n1] = '\0';
 
-    // 2. Split lines manually
-    string ip1, ip2, p1s, p2s;
     vector<string> lines;
     string cur;
     for (int i = 0; i < n1; i++) {
@@ -138,15 +146,13 @@ int isPeerOnline(const string &userId) {
     }
     if (!cur.empty()) lines.push_back(cur);
 
-    if (lines.size() < 4) return -1;
+    if (lines.size() < 2) return -1;
 
-    string TrackerIP1 = lines[0];
-    int TrackerPort1 = stoi(lines[1]);
-    string TrackerIP2 = lines[2];
-    int TrackerPort2 = stoi(lines[3]);
+    string TrackerIP = lines[0];
+    int TrackerPort = stoi(lines[1]);
 
     // connecting to the tracker to check whether the peer is online or not using TLS
-    SSL* tkSSL = connectToTrackerSSL(TrackerIP1, TrackerPort1, TrackerIP2, TrackerPort2);
+    SSL* tkSSL = connectToTrackerSSL(TrackerIP, TrackerPort);
     if (!tkSSL) {
         return -1;
     }
@@ -273,6 +279,10 @@ void startDownloadFromTrackerResponse(const string &trackerResponse, const strin
     };
 
     cout << "Destination: " << destPath << "\n";
+    {
+        lock_guard<mutex> lock(localPathMutex);
+        fileNameToGroupId[fileInfoFromTracker.fileName] = groupId;
+    }
 
     // ---------------- collect unique peers, check each exactly once ----------------
     set<string> allPeerIds;
@@ -356,8 +366,12 @@ void startDownloadFromTrackerResponse(const string &trackerResponse, const strin
             for (const auto& candidatePeer : peerset) {
                 auto [peerIp, peerPort] = splitPeer(candidatePeer);
                 chunkData.clear();
+                string expected;
+                if (chunkIndex >= 0 && chunkIndex < (int)fileInfoFromTracker.pieceShaHex.size()) {
+                    expected = fileInfoFromTracker.pieceShaHex[chunkIndex];
+                }
                 fetchingSuccessful = fetchChunkFromPeer(peerIp, peerPort, fileInfoFromTracker.fileName,
-                                                        chunkIndex, destPath, CHUNK_SIZE, chunkData);
+                                                        chunkIndex, destPath, CHUNK_SIZE, expected, chunkData);
                 if (fetchingSuccessful) break;  // got it, stop trying other peers
 
                 lock_guard<mutex> lg(coutMutex);

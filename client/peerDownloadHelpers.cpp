@@ -21,7 +21,7 @@ static bool recvAllSSL(SSL* ssl, char *buf, size_t len) {
     return true;
 }
 
-bool fetchChunkFromPeer(const string &peerIp, int peerPort, const string &fileName, int chunkIndex, const string &localDestPath, size_t chunkSize, vector<char> &outChunkData) {
+bool fetchChunkFromPeer(const string &peerIp, int peerPort, const string &fileName, int chunkIndex, const string &localDestPath, size_t chunkSize, const string &expectedSha1, vector<char> &outChunkData) {
     // we will send the data in outChunkData
     // 1. connect to the peer at peerIp:peerPort over TCP
     int sock = socket(AF_INET, SOCK_STREAM, 0);
@@ -41,7 +41,7 @@ bool fetchChunkFromPeer(const string &peerIp, int peerPort, const string &fileNa
     }
 
     // Wrap the TCP connection in TLS
-    SSL* peerSSL = connectSSL(g_clientSSLCtx, sock);
+    SSL* peerSSL = connectSSL(g_clientSSLCtx, sock, peerIp);
     if (!peerSSL) {
         close(sock);
         return false;
@@ -95,7 +95,9 @@ bool fetchChunkFromPeer(const string &peerIp, int peerPort, const string &fileNa
         int size = 0;
         string serverHash, ivHex;
         hs >> size >> serverHash >> ivHex;
-        if (size <= 0 || serverHash.empty() || ivHex.empty()) { 
+        // Ciphertext of a 512 KB piece with AES-CBC padding is at most one extra block.
+        const int kMaxCipherBytes = 512 * 1024 + 16;
+        if (size <= 0 || size > kMaxCipherBytes || serverHash.empty() || ivHex.empty()) { 
             SSL_shutdown(peerSSL);
             SSL_free(peerSSL);
             close(sock);
@@ -148,8 +150,11 @@ bool fetchChunkFromPeer(const string &peerIp, int peerPort, const string &fileNa
 
         // verify hash
         string localHash = sha1_hex_buffer(reinterpret_cast<const unsigned char*>(outChunkData.data()), outChunkData.size());
-        if (localHash != serverHash) {
-            cerr << "[Fetcher] CHUNK hash mismatch for " << fileName << " idx=" << chunkIndex << " expected=" << serverHash << " got=" << localHash << "\n";
+        // The expected hash was stored by the tracker at upload time. The hash in the
+        // chunk header was computed by this seeder and is not the authority.
+        if (expectedSha1.empty() || expectedSha1 == "NONE" || localHash != expectedSha1) {
+            cerr << "[Fetcher] CHUNK hash mismatch for " << fileName << " idx=" << chunkIndex
+                 << " tracker=" << expectedSha1 << " got=" << localHash << "\n";
             SSL_shutdown(peerSSL);
             SSL_free(peerSSL);
             close(sock);

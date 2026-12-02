@@ -33,66 +33,39 @@ int main(int argc, char *argv[]) {
     /********************************************************************************************************
                         Extracting the tracker info from the command line args
     ********************************************************************************************************/
-    if (argc != 3) {
-        cout << "Command usage: ./tracker tracker_info_filename.txt <tracker_number>\n";
+    if (argc != 2) {
+        cout << "Command usage: ./tracker tracker_info_filename.txt\n";
         return -1;
     }
     
     string tracker_info = argv[1];
-    int trackerNumber = stoi(argv[2]);
 
     /********************************************************************************************************
                         Extracting the tracker info from tracker_info.txt
     ********************************************************************************************************/
     string currentTrackerIP;
     int currentTrackerPort;
-    if (!extractTrackerInfo(tracker_info, trackerNumber, currentTrackerIP, currentTrackerPort)) {
+    if (!extractTrackerInfo(tracker_info, currentTrackerIP, currentTrackerPort)) {
         cerr << "Failed to load tracker info" << endl;
         return -1;
     }
 
-
-    // This will look into the file and figure out which is the peer client, anyways the client will first try to connect with tracker 1
-    // and if it is down then only it will move to the other tracker
-    string peerIP;
-    int peerPort;
-    int peerTrackerNumber;
-
-    if (trackerNumber == 1) peerTrackerNumber = 2;
-    else if (trackerNumber == 2) peerTrackerNumber = 1;
-
-    if (!extractTrackerInfo(tracker_info, peerTrackerNumber, peerIP, peerPort)) {
-        cerr << "Failed to load peer tracker info" << endl;
-        return -1;
-    } 
-
     /********************************************************************************************************
-                        Initialize OpenSSL and load TLS certificates (Fix 2)
+                        Initialize OpenSSL and load TLS certificates
     ********************************************************************************************************/
     initOpenSSL();
 
-    // Determine certs path relative to executable location
     // Certs are expected in ../certs/ relative to the tracker directory
     string certPath = "../certs/server.crt";
     string keyPath  = "../certs/server.key";
-    string caPath   = "../certs/ca.crt";
 
     g_serverSSLCtx = initServerSSLCtx(certPath, keyPath);
-    g_clientSSLCtx = initClientSSLCtx(caPath);
 
     /********************************************************************************************************
-                    Thread for listening to QUIT and connection between peer trackers
+                    Thread for listening to QUIT
     ********************************************************************************************************/
-    // We are creating a thread to listen for quit command so that tracker can shut down
     thread consoleThread(consoleListener);
     consoleThread.detach();
-
-    /********************************************************************************************************
-                             Thread for connecting to the peer tracker
-    ********************************************************************************************************/
-    // Connect to the peer tracker, means one will connect to other to start syncing
-    thread keepPeerConnectedThread(keepPeerConnected, peerIP, peerPort);
-    keepPeerConnectedThread.detach();
 
 
     /********************************************************************************************************

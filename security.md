@@ -5,7 +5,7 @@ This document outlines the end-to-end security architecture of the Distributed P
 ---
 
 ## 1. Network-Level Security: TLS Encrypted Connections
-All communication channels (client-to-tracker, tracker-to-tracker sync, and peer-to-peer chunk transfers) are encrypted using TLS (Transport Layer Security) via OpenSSL.
+All communication channels (client-to-tracker and peer-to-peer chunk transfers) are encrypted using TLS (Transport Layer Security) via OpenSSL. The tracker is a single process; there is no tracker-to-tracker sync channel.
 
 ### Implementation Details:
 * **Protocol & Wrapping:** Connections are wrapped using `SSL_CTX` in `client/tlsUtil.cpp` and `tracker/tlsUtil.cpp`.

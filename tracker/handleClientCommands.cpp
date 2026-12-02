@@ -18,7 +18,7 @@ static void sslSend(SSL* ssl, const string &msg) {
     if (ssl) SSL_write(ssl, msg.c_str(), msg.size());
 }
 
-void applyCommand(const string &message, SSL* ssl, bool isSync, const string &verifiedIP) {
+void applyCommand(const string &message, SSL* ssl, const string &verifiedIP) {
     stringstream ss(message);
     string cmd;
     ss >> cmd;
@@ -34,22 +34,15 @@ void applyCommand(const string &message, SSL* ssl, bool isSync, const string &ve
             lock_guard<mutex> lock(usersInfoMutex);
             if (usersInfo.find(userid) != usersInfo.end()) {
                 // User already exists
-                if (!isSync) {
+                
                     sslSend(ssl, "User already exists: " + userid + "\n");
-                }
+                
             } 
             else {
                 User newUser;
                 newUser.userId   = userid;
 
-                if (isSync) {
-                    // Sync message carries pre-hashed credentials: create_user <userid> <hash> <salt> <pubkey_hex>
-                    string salt;
-                    ss >> salt >> pubkeyHex;
-                    newUser.passwordHash = password;  // already hashed
-                    newUser.salt = salt;
-                    newUser.publicKeyPEM = fromHex(pubkeyHex);
-                } else {
+                
                     ss >> pubkeyHex;
                     // Fresh registration: hash the plaintext password (Fix 1)
                     string salt = generateSalt();
@@ -58,7 +51,7 @@ void applyCommand(const string &message, SSL* ssl, bool isSync, const string &ve
                     newUser.salt = salt;
                     newUser.publicKeyPEM = fromHex(pubkeyHex);
                     cout << "\033[36m[Security] Password hashed & public key registered for user: " << userid << "\033[0m" << endl;
-                }
+                
 
                 newUser.loggedIn = false;
                 newUser.ip       = "";
@@ -68,166 +61,12 @@ void applyCommand(const string &message, SSL* ssl, bool isSync, const string &ve
 
                 usersInfo[userid] = newUser;
 
-                if (!isSync) {
+                
                     sslSend(ssl, "User created successfully: " + userid + "\n");
-                    // Forward the HASHED form to peer tracker (never forward plaintext)
-                    forwardToPeer("create_user " + userid + " " + newUser.passwordHash + " " + newUser.salt + " " + toHex(newUser.publicKeyPEM));
-                }
             }
         }
     }
     
-    /********************************************************************************************************
-                                            Login Challenge
-    ********************************************************************************************************/
-    else if (cmd == "login_challenge") {
-        string userid;
-        ss >> userid;
-
-        bool isLocked = false;
-        int remainingTime = 0;
-        {
-            lock_guard<mutex> lock(usersInfoMutex);
-            auto it = usersInfo.find(userid);
-            if (it != usersInfo.end()) {
-                if (it->second.failedAttempts >= 5 && time(nullptr) - it->second.lockTime < 30) {
-                    isLocked = true;
-                    remainingTime = 30 - (time(nullptr) - it->second.lockTime);
-                }
-            } else {
-                sslSend(ssl, "ERROR User does not exist\n");
-                return;
-            }
-        }
-
-        if (isLocked) {
-            sslSend(ssl, "ERROR Account locked. Try again in " + to_string(remainingTime) + " seconds.\n");
-            return;
-        }
-
-        // Generate challenge
-        unsigned char challBytes[32];
-        if (RAND_bytes(challBytes, 32) <= 0) {
-            sslSend(ssl, "ERROR Failed to generate challenge\n");
-            return;
-        }
-        string challengeHex = toHex(string((char*)challBytes, 32));
-
-        {
-            int sslFd = SSL_get_fd(ssl);
-            lock_guard<mutex> lock(sessionMutex);
-            pendingChallenges[sslFd] = challengeHex;
-        }
-
-        sslSend(ssl, "CHALLENGE " + challengeHex + "\n");
-    }
-
-    /********************************************************************************************************
-                                            Login Response (Challenge-Response Verification)
-    ********************************************************************************************************/
-    else if (cmd == "login_response") {
-        string userid, signatureHex, clientIp, clientPortStr;
-        ss >> userid >> signatureHex >> clientIp >> clientPortStr;
-
-        if (!isSync) {
-            if (!verifiedIP.empty()) {
-                clientIp = verifiedIP;
-            }
-            // Check active session
-            {
-                int sslFd = SSL_get_fd(ssl);
-                lock_guard<mutex> lock(sessionMutex);
-                auto sessionIt = activeSessions.find(sslFd);
-                if (sessionIt != activeSessions.end()) {
-                    sslSend(ssl, "You are already logged in as " + sessionIt->second + ". Please logout first.\n");
-                    return;
-                }
-            }
-        }
-
-        // Check lock status
-        bool isLocked = false;
-        int remainingTime = 0;
-        {
-            lock_guard<mutex> lock(usersInfoMutex);
-            auto it = usersInfo.find(userid);
-            if (it != usersInfo.end()) {
-                if (it->second.failedAttempts >= 5 && time(nullptr) - it->second.lockTime < 30) {
-                    isLocked = true;
-                    remainingTime = 30 - (time(nullptr) - it->second.lockTime);
-                }
-            }
-        }
-
-        if (isLocked) {
-            sslSend(ssl, "ERROR Account locked. Try again in " + to_string(remainingTime) + " seconds.\n");
-            return;
-        }
-
-        // Retrieve challenge
-        string challengeHex;
-        int sslFd = SSL_get_fd(ssl);
-        if (!isSync) {
-            lock_guard<mutex> lock(sessionMutex);
-            auto it = pendingChallenges.find(sslFd);
-            if (it != pendingChallenges.end()) {
-                challengeHex = it->second;
-            }
-        } else {
-            challengeHex = "SYNC_PLACEHOLDER";
-        }
-
-        if (!isSync && challengeHex.empty()) {
-            sslSend(ssl, "ERROR No pending challenge found\n");
-            return;
-        }
-
-        // Verify signature
-        bool loginSuccessful = false;
-        {
-            lock_guard<mutex> lock(usersInfoMutex);
-            auto it = usersInfo.find(userid);
-            if (it == usersInfo.end()) {
-                if (!isSync) sslSend(ssl, "User does not exist: " + userid + "\n");
-            } else {
-                bool sigVerified = false;
-                if (isSync) {
-                    sigVerified = true;
-                } else {
-                    sigVerified = verifySignature(challengeHex, signatureHex, it->second.publicKeyPEM);
-                }
-
-                if (!sigVerified) {
-                    it->second.failedAttempts++;
-                    it->second.lockTime = time(nullptr);
-                    if (!isSync) {
-                        sslSend(ssl, "ERROR Invalid challenge signature. Attempts: " + to_string(it->second.failedAttempts) + "/5\n");
-                    }
-                } else {
-                    // Success
-                    it->second.failedAttempts = 0;
-                    it->second.lockTime = 0;
-                    it->second.loggedIn = true;
-                    it->second.ip = clientIp;
-                    it->second.port = stoi(clientPortStr);
-                    loginSuccessful = true;
-                }
-            }
-        }
-
-        if (loginSuccessful) {
-            if (!isSync) {
-                {
-                    lock_guard<mutex> lock(sessionMutex);
-                    activeSessions[sslFd] = userid;
-                    pendingChallenges.erase(sslFd);
-                }
-                sslSend(ssl, "Login successful: " + userid + "\n");
-                forwardToPeer(message);
-            }
-        }
-    }
-
     /********************************************************************************************************
                                                 Legacy Login (Fallback with Brute Force)
     ********************************************************************************************************/
@@ -237,7 +76,7 @@ void applyCommand(const string &message, SSL* ssl, bool isSync, const string &ve
 
         bool loginSuccessful = false;
 
-        if (!isSync) {
+        
             if (!verifiedIP.empty()) {
                 clientIp = verifiedIP;
             }
@@ -254,33 +93,33 @@ void applyCommand(const string &message, SSL* ssl, bool isSync, const string &ve
                     return; // stop here
                 }
             }
-        }
+        
 
         {
             lock_guard<mutex> lock(usersInfoMutex);
             auto it = usersInfo.find(userid);
 
             if (it == usersInfo.end()) {
-                if (!isSync) {
+                
                     sslSend(ssl, "User does not exist: " + userid + "\n");
-                }
+                
             } 
-            else if (it->second.failedAttempts >= 5 && time(nullptr) - it->second.lockTime < 30) {
-                if (!isSync) {
-                    int remaining = 30 - (time(nullptr) - it->second.lockTime);
+            else if (it->second.failedAttempts >= 5 && time(nullptr) - it->second.lockTime < 300) {
+                
+                    int remaining = 300 - (time(nullptr) - it->second.lockTime);
                     sslSend(ssl, "ERROR Account locked. Try again in " + to_string(remaining) + " seconds.\n");
-                }
+                
             }
             // Fix 1: Verify password by hashing with stored salt and comparing hashes
-            else if (hashPassword(password, it->second.salt) != it->second.passwordHash) {
+            else if (!passwordMatches(password, it->second.salt, it->second.passwordHash)) {
                 it->second.failedAttempts++;
                 it->second.lockTime = time(nullptr);
-                if (!isSync) {
+                
                     sslSend(ssl, "Invalid password for user: " + userid + ". Attempts: " + to_string(it->second.failedAttempts) + "/5\n");
-                }
+                
             } 
             else if (it->second.loggedIn) {
-                if (!isSync) {
+                
                     // User is already logged in, but allow rebind on new socket (failover case)
                     {
                         int sslFd = SSL_get_fd(ssl);
@@ -288,7 +127,7 @@ void applyCommand(const string &message, SSL* ssl, bool isSync, const string &ve
                         activeSessions[sslFd] = userid;  // bind this new socket to user and add it to the activeSessions
                     }
                     sslSend(ssl, "Login successful: " + userid + " (reconnected)\n");
-                }
+                
             }
             else {
                 // success: update user info
@@ -296,13 +135,18 @@ void applyCommand(const string &message, SSL* ssl, bool isSync, const string &ve
                 it->second.lockTime = 0;
                 it->second.loggedIn = true;
                 it->second.ip = clientIp;
-                it->second.port = stoi(clientPortStr);
+                try {
+                    it->second.port = stoi(clientPortStr);
+                } catch (...) {
+                    sslSend(ssl, "ERROR bad listen port\n");
+                    return;
+                }
                 loginSuccessful = true;
             }
         }
 
         if (loginSuccessful) {
-            if (!isSync) {
+            
                 // Only add to activeSessions on client (not sync)
                 {
                     int sslFd = SSL_get_fd(ssl);
@@ -312,8 +156,8 @@ void applyCommand(const string &message, SSL* ssl, bool isSync, const string &ve
                 sslSend(ssl, "Login successful: " + userid + "\n");
 
                 // replicate successful login to peer tracker
-                forwardToPeer(message);
-            }
+                
+            
         }
     }
 
@@ -326,7 +170,7 @@ void applyCommand(const string &message, SSL* ssl, bool isSync, const string &ve
 
         string currentUserId;
 
-        if (!isSync) {
+        
             // find the current user tied to this socket
             {
                 int sslFd = SSL_get_fd(ssl);
@@ -338,22 +182,15 @@ void applyCommand(const string &message, SSL* ssl, bool isSync, const string &ve
                 }
                 currentUserId = it->second;
             }
-        } 
-        else {
-            string ownerFromMsg;
-            if (!(ss >> ownerFromMsg)) {
-                return; 
-            }
-            currentUserId = ownerFromMsg;
-        }
+        
 
         {
             lock_guard<mutex> lock(groupsMutex);
 
             if (groupOwners.find(groupid) != groupOwners.end()) {
-                if (!isSync) {
+                
                     sslSend(ssl, "Group already exists: " + groupid + "\n");
-                }
+                
             } 
             else {
                 // we will give ownership to this user and then add it as the member of this group as well
@@ -361,13 +198,13 @@ void applyCommand(const string &message, SSL* ssl, bool isSync, const string &ve
                 groupMembers[groupid].insert(currentUserId);
                 groupKeys[groupid][currentUserId] = encKey;
 
-                if (!isSync) {
+                
                     sslSend(ssl, "Group created successfully: " + groupid +
                                         " (Owner: " + currentUserId + ")\n");
 
                     // forward with explicit owner for peer sync
-                    forwardToPeer("create_group " + groupid + " " + encKey + " " + currentUserId);
-                }
+                    
+                
             }
         }
     }
@@ -376,7 +213,7 @@ void applyCommand(const string &message, SSL* ssl, bool isSync, const string &ve
                                                 List groups
     ********************************************************************************************************/
     else if (cmd == "list_groups") {
-        if (!isSync) {
+        
             string currentUserId;
             {
                 int sslFd = SSL_get_fd(ssl);
@@ -405,7 +242,7 @@ void applyCommand(const string &message, SSL* ssl, bool isSync, const string &ve
 
                 sslSend(ssl, reply.str());
             }
-        }
+        
     }
 
     /********************************************************************************************************
@@ -417,7 +254,7 @@ void applyCommand(const string &message, SSL* ssl, bool isSync, const string &ve
 
         string currentUserId;
 
-        if (!isSync) {
+        
             // user must be logged in
             {
                 int sslFd = SSL_get_fd(ssl);
@@ -429,50 +266,44 @@ void applyCommand(const string &message, SSL* ssl, bool isSync, const string &ve
                 }
                 currentUserId = it->second;
             }
-        } 
-        else {
-            // in sync mode, we expect "<groupid> <userId>" in message
-            if (!(ss >> currentUserId)) {
-                return; // malformed sync message
-            }
-        }
+        
 
         {
             lock_guard<mutex> lock(groupsMutex);
 
             // check if the group exists
             if (groupOwners.find(groupid) == groupOwners.end()) {
-                if (!isSync) {
+                
                     sslSend(ssl, "Group does not exist: " + groupid + "\n");
-                }
+                
                 return;
             }
 
             // check if the user is already a member
             if (groupMembers[groupid].count(currentUserId)) {
-                if (!isSync) {
+                
                     sslSend(ssl, "You are already a member of group: " + groupid + "\n");
-                }
+                
                 return;
             }
 
             // check if it has been already requested
             if (groupJoinRequests[groupid].count(currentUserId)) {
-                if (!isSync) {
+                
                     sslSend(ssl, "You already requested to join group: " + groupid + "\n");
-                }
+                
                 return;
             }
 
             // add request
             groupJoinRequests[groupid].insert(currentUserId);
 
-            if (!isSync) {
+            
                 sslSend(ssl, "Join request sent for group: " + groupid + "\n");
 
                 // forward with explicit userId included
-                forwardToPeer("join_group " + groupid + " " + currentUserId);
-            }
+                
+            
         }
     }
 
@@ -485,7 +316,7 @@ void applyCommand(const string &message, SSL* ssl, bool isSync, const string &ve
 
         string currentUserId;
 
-        if (!isSync) {
+        
             // must be logged in
             {
                 int sslFd = SSL_get_fd(ssl);
@@ -497,30 +328,24 @@ void applyCommand(const string &message, SSL* ssl, bool isSync, const string &ve
                 }
                 currentUserId = it->second;
             }
-        } 
-        else {
-            // in sync mode, we expect "<groupid> <userId>"
-            if (!(ss >> currentUserId)) {
-                return; // malformed sync message
-            }
-        }
+        
 
         {
             lock_guard<mutex> lock(groupsMutex);
 
             auto ownerIt = groupOwners.find(groupid);
             if (ownerIt == groupOwners.end()) {
-                if (!isSync) {
+                
                     sslSend(ssl, "Group does not exist: " + groupid + "\n");
-                }
+                
                 return;
             }
 
             // check membership
             if (!groupMembers[groupid].count(currentUserId)) {
-                if (!isSync) {
+                
                     sslSend(ssl, "You are not a member of group: " + groupid + "\n");
-                }
+                
                 return;
             }
 
@@ -529,10 +354,10 @@ void applyCommand(const string &message, SSL* ssl, bool isSync, const string &ve
 
             if (ownerIt->second != currentUserId) {
                 // normal member leaves
-                if (!isSync) {
+                
                     sslSend(ssl, "You left the group: " + groupid + "\n");
-                    forwardToPeer("leave_group " + groupid + " " + currentUserId);
-                }
+                    
+                
             } 
             else {
                 // owner leaving
@@ -540,11 +365,11 @@ void applyCommand(const string &message, SSL* ssl, bool isSync, const string &ve
                     string newOwner = *groupMembers[groupid].begin();
                     groupOwners[groupid] = newOwner;
 
-                    if (!isSync) {
+                    
                         sslSend(ssl, "You left the group: " + groupid +
                                             ". Ownership transferred to " + newOwner + "\n");
-                        forwardToPeer("leave_group " + groupid + " " + currentUserId);
-                    }
+                        
+                    
                 } 
                 else {
                     // no members left, delete group
@@ -552,11 +377,11 @@ void applyCommand(const string &message, SSL* ssl, bool isSync, const string &ve
                     groupMembers.erase(groupid);
                     groupJoinRequests.erase(groupid);
 
-                    if (!isSync) {
+                    
                         sslSend(ssl, "You left the group: " + groupid +
                                             ". Group has been deleted as no members remain.\n");
-                        forwardToPeer("leave_group " + groupid + " " + currentUserId);
-                    }
+                        
+                    
                 }
             }
         }
@@ -566,7 +391,7 @@ void applyCommand(const string &message, SSL* ssl, bool isSync, const string &ve
                                                 list_requests
     ********************************************************************************************************/
     else if (cmd == "list_requests") {
-        if (!isSync) {
+        
             string groupid;
             ss >> groupid;
 
@@ -612,7 +437,7 @@ void applyCommand(const string &message, SSL* ssl, bool isSync, const string &ve
 
                 sslSend(ssl, reply.str());
             }
-        }
+        
     }
 
     /********************************************************************************************************
@@ -624,7 +449,7 @@ void applyCommand(const string &message, SSL* ssl, bool isSync, const string &ve
 
         string currentUserId;
 
-        if (!isSync) {
+        
             // must be logged in
             {
                 int sslFd = SSL_get_fd(ssl);
@@ -636,39 +461,34 @@ void applyCommand(const string &message, SSL* ssl, bool isSync, const string &ve
                 }
                 currentUserId = it->second;
             }
-        } 
-        else {
-            if (!(ss >> currentUserId)) {
-                return; // malformed sync message
-            }
-        }
+        
 
         {
             lock_guard<mutex> lock(groupsMutex);
 
             auto owner = groupOwners.find(groupid);
             if (owner == groupOwners.end()) {
-                if (!isSync) {
+                
                     sslSend(ssl, "Group does not exist: " + groupid + "\n");
-                }
+                
                 return;
             }
 
             // only owner can accept requests
             if (owner->second != currentUserId) {
-                if (!isSync) {
+                
                     sslSend(ssl, "Only group owner can accept requests\n");
-                }
+                
                 return;
             }
 
             // check if targetUser has requested
             auto request = groupJoinRequests.find(groupid);
             if (request == groupJoinRequests.end() || !request->second.count(targetUser)) {
-                if (!isSync) {
+                
                     sslSend(ssl, "No join request from user " + targetUser +
                                         " for group " + groupid + "\n");
-                }
+                
                 return;
             }
 
@@ -677,12 +497,12 @@ void applyCommand(const string &message, SSL* ssl, bool isSync, const string &ve
             groupMembers[groupid].insert(targetUser);
             groupKeys[groupid][targetUser] = encKey;
 
-            if (!isSync) {
+            
                 sslSend(ssl, "User " + targetUser + " added to group " + groupid + "\n");
 
                 // forward with explicit owner for peer sync
-                forwardToPeer("accept_request " + groupid + " " + targetUser + " " + encKey + " " + currentUserId);
-            }
+                
+            
         }
     }
 
@@ -761,7 +581,7 @@ void applyCommand(const string &message, SSL* ssl, bool isSync, const string &ve
 
         string currentUserId;
 
-        if (!isSync) {
+        
             // must be logged in
             {
                 int sslFd = SSL_get_fd(ssl);
@@ -784,28 +604,24 @@ void applyCommand(const string &message, SSL* ssl, bool isSync, const string &ve
             if (!verifiedIP.empty()) {
                 clientIP = verifiedIP;
             }
-        } else {
-            if (!(ss >> groupid >> fileName >> fileSize >> numChunks >> clientIP >> clientPort >> currentUserId)) {
-                return;
-            }
-        }
+        
 
         // Validate group exists and user is a member (or owner)
         {
             lock_guard<mutex> lock(groupsMutex);
             if (groupOwners.find(groupid) == groupOwners.end()) {
-                if (!isSync) {
+                
                     sslSend(ssl, "Group does not exist: " + groupid + "\n");
-                }
+                
                 return;
             }
             // Verify membership for non-sync requests
-            if (!isSync) {
+            
                 if (groupMembers[groupid].count(currentUserId) == 0) {
                     sslSend(ssl, "You are not a member of group: " + groupid + "\n");
                     return;
                 }
-            }
+            
         }
 
         // Register / update FileInfo in fileTable
@@ -825,15 +641,8 @@ void applyCommand(const string &message, SSL* ssl, bool isSync, const string &ve
             }
         }
 
-        if (!isSync) {
+        
             sslSend(ssl, "Upload registered for file: " + fileName + "\n");
-
-            // forward to peer tracker for sync with explicit owner appended
-            // Format forwarded: upload_file <groupid> <fileName> <fileSize> <numChunks> <clientIP> <clientPort> <owner>
-            forwardToPeer("upload_file " + groupid + " " + fileName + " " + to_string(fileSize)
-                        + " " + to_string(numChunks) + " " + clientIP + " " + to_string(clientPort)
-                        + " " + currentUserId);
-        }
     }
 
     /********************************************************************************************************
@@ -844,7 +653,7 @@ void applyCommand(const string &message, SSL* ssl, bool isSync, const string &ve
         ss >> groupid;
 
         string currentUserId;
-        if (!isSync) {
+        
             // must be logged in
             {
                 int sslFd = SSL_get_fd(ssl);
@@ -856,19 +665,12 @@ void applyCommand(const string &message, SSL* ssl, bool isSync, const string &ve
                 }
                 currentUserId = it->second;
             }
-        } else {
-            // in sync mode, we don't expect list_files normally; if you ever forward it,
-            // the owner/user can be included. We'll try to read it but it's optional.
-            if (!(ss >> currentUserId)) {
-                // not fatal for listing; proceed without an explicit owner
-                currentUserId.clear();
-            }
-        }
+        
 
         if (groupid.empty()) {
-            if (!isSync) {
+            
                 sslSend(ssl, "Usage: list_files <group_id>\n");
-            }
+            
             return;
         }
 
@@ -879,7 +681,7 @@ void applyCommand(const string &message, SSL* ssl, bool isSync, const string &ve
                 sslSend(ssl, "Group does not exist: " + groupid + "\n");
                 return;
             }
-            if (!isSync && groupMembers[groupid].count(currentUserId) == 0) {
+            if (groupMembers[groupid].count(currentUserId) == 0) {
                 sslSend(ssl, "You are not a member of group: " + groupid + "\n");
                 return;
             }
@@ -908,7 +710,7 @@ void applyCommand(const string &message, SSL* ssl, bool isSync, const string &ve
                                                     download_file
     ********************************************************************************************************/
     else if (cmd == "download_file") {
-        handleDownload(cmd, message, ssl, isSync);
+        handleDownload(cmd, message, ssl);
         return;
     }
 
@@ -962,13 +764,13 @@ void applyCommand(const string &message, SSL* ssl, bool isSync, const string &ve
         string groupid, fileName;
         ss >> groupid >> fileName;
         if (groupid.empty() || fileName.empty()) {
-            if (!isSync) sslSend(ssl, "Usage: stop_share <group_id> <file_name>\n");
+            sslSend(ssl, "Usage: stop_share <group_id> <file_name>\n");
             return;
         }
 
         // Determine user + peerId (unified)
         string userId, ip; int port = 0;
-        if (!isSync) {
+        
             // must be logged in
             {
                 int sslFd = SSL_get_fd(ssl);
@@ -990,26 +792,17 @@ void applyCommand(const string &message, SSL* ssl, bool isSync, const string &ve
                 if (groupOwners.find(groupid) == groupOwners.end()) { sslSend(ssl, "Group does not exist\n"); return; }
                 if (!groupMembers[groupid].count(userId)) { sslSend(ssl, "You are not a member of this group\n"); return; }
             }
-        } else {
-            // SYNC form: stop_share <groupid> <fileName> <userId> <ip> <port>
-            if (!(ss >> userId >> ip >> port)) return;
-        }
+        
 
         const string peerId = ip + ":" + to_string(port);
         bool removed = removePeerFromFile(groupid, fileName, peerId);
 
-        if (!isSync) {
+        
             // reply to client
             ostringstream r; 
             r << (removed ? "Stopped sharing " : "No changes")
             << fileName << " in " << groupid << "\n";
             sslSend(ssl, r.str());
-
-            // replicate to peers
-            ostringstream fwd;
-            fwd << "stop_share " << groupid << " " << fileName << " " << userId << " " << ip << " " << port;
-            forwardToPeer(fwd.str());
-        }
     }
 
     /********************************************************************************************************
@@ -1020,7 +813,7 @@ void applyCommand(const string &message, SSL* ssl, bool isSync, const string &ve
         int sslFd = ssl ? SSL_get_fd(ssl) : -1;
 
         // identify who exactly is logging out 
-        if (!isSync) {
+        
             lock_guard<mutex> lock(sessionMutex);
             auto it = activeSessions.find(sslFd);
             if (it == activeSessions.end()) {
@@ -1029,14 +822,7 @@ void applyCommand(const string &message, SSL* ssl, bool isSync, const string &ve
             }
             currentUserId = it->second;
             activeSessions.erase(it);
-        } else {
-            if (!(ss >> currentUserId)) return; // malformed sync message
-            lock_guard<mutex> lock(sessionMutex);
-            for (auto it = activeSessions.begin(); it != activeSessions.end();) {
-                if (it->second == currentUserId) it = activeSessions.erase(it);
-                else ++it;
-            }
-        }
+        
 
         // mark the user as logged out and capture their ip:port before clearing
         string loggedOutIp;
@@ -1097,11 +883,64 @@ void applyCommand(const string &message, SSL* ssl, bool isSync, const string &ve
             }
         }
 
-        if (!isSync) {
+        
             sslSend(ssl, "User " + currentUserId + " logged out successfully.\n");
-            forwardToPeer("logout " + currentUserId);
-        }
     } 
+
+    else if (cmd == "upload_piecehash") {
+        // upload_piecehash <group> <file> <index> <sha1hex>
+        // Stored once, from the uploader. Downloaders compare pieces to this, not to the seeder.
+        string gid, fname, hex;
+        int index = -1;
+        ss >> gid >> fname >> index >> hex;
+        if (gid.empty() || fname.empty() || index < 0 || hex.size() != 40) {
+            sslSend(ssl, "ERROR bad piece hash\n");
+            return;
+        }
+
+        string currentUserId;
+        {
+            int sslFd = SSL_get_fd(ssl);
+            lock_guard<mutex> lock(sessionMutex);
+            auto it = activeSessions.find(sslFd);
+            if (it == activeSessions.end()) {
+                sslSend(ssl, "You must be logged in to register piece hashes\n");
+                return;
+            }
+            currentUserId = it->second;
+        }
+        {
+            lock_guard<mutex> lock(groupsMutex);
+            if (groupMembers[gid].count(currentUserId) == 0) {
+                sslSend(ssl, "You are not a member of group: " + gid + "\n");
+                return;
+            }
+        }
+        {
+            lock_guard<mutex> lock(fileTableMutex);
+            auto git = fileTable.find(gid);
+            if (git == fileTable.end() || git->second.find(fname) == git->second.end()) {
+                sslSend(ssl, "ERROR file is not registered\n");
+                return;
+            }
+            FileInfo &fi = git->second[fname];
+            if (fi.uploaderId != currentUserId) {
+                sslSend(ssl, "ERROR only the uploader can register piece hashes\n");
+                return;
+            }
+            if (index >= fi.numChunks) {
+                sslSend(ssl, "ERROR piece index out of range\n");
+                return;
+            }
+            if ((int)fi.pieceShaHex.size() < fi.numChunks) fi.pieceShaHex.resize(fi.numChunks);
+            if (!fi.pieceShaHex[index].empty() && fi.pieceShaHex[index] != hex) {
+                sslSend(ssl, "ERROR piece hash already set\n");
+                return;
+            }
+            fi.pieceShaHex[index] = hex;
+        }
+        sslSend(ssl, "OK piece hash\n");
+    }
 
     else if (cmd == "upload_filehash") {
         // Format: upload_filehash <groupid> <fileName> <hex> <signature>
@@ -1112,14 +951,11 @@ void applyCommand(const string &message, SSL* ssl, bool isSync, const string &ve
         {
             lock_guard<std::mutex> lock(fileTableMutex);
             FileInfo &fi = fileTable[gid][fname];
-            fi.fileName = fname;                 
-            fi.fileShaHex = hex;       
+            fi.fileName = fname;
+            fi.fileShaHex = hex;
             fi.fileSignature = sig;
         }
-
-        if (!isSync) {
-            forwardToPeer("upload_filehash " + gid + " " + fname + " " + hex + " " + sig);
-        }
+        sslSend(ssl, "OK file hash\n");
     }
 
     else {
@@ -1129,9 +965,9 @@ void applyCommand(const string &message, SSL* ssl, bool isSync, const string &ve
 
 void handleClientCommands(SSL* ssl) {
     char buffer[4096];
-    bool isSyncConnection = false;
 
-    // Fix 3: Extract verified client IP from the socket using getpeername()
+    // Extract the client IP from the socket. The tracker uses this instead of
+    // whatever IP the client claims in the command.
     string verifiedIP;
     int underlyingFd = SSL_get_fd(ssl);
     if (underlyingFd >= 0) {
@@ -1153,29 +989,24 @@ void handleClientCommands(SSL* ssl) {
         }
 
         string message(buffer, bytesReceived);
-
-        // First check whether this is the SYNC command or the actual tracker command
-        if (message.rfind("SYNC ", 0) == 0) {
-            isSyncConnection = true;
-            std::string forwarded = message.substr(5);  // if it is sync command then trim the SYNC and send it to the tracker
-            applyCommand(forwarded, nullptr, true);
-            continue;
+        string shown = message;
+        if (message.rfind("login ", 0) == 0 || message.rfind("create_user ", 0) == 0) {
+            stringstream ps(message);
+            string c, u;
+            ps >> c >> u;
+            shown = c + " " + u + " (secret not logged)\n";
         }
-
-        // If it is not a sync command then, its the actual tracker command
-        cout << "\033[35m[Client Command]\033[0m " << message << endl;
-        applyCommand(message, ssl, false, verifiedIP); // Pass verified IP (Fix 3)
+        cout << "\033[35m[Client Command]\033[0m " << shown << endl;
+        applyCommand(message, ssl, verifiedIP);
     }
 
-    // Clean up: remove session and close SSL
     {
         lock_guard<mutex> lock(sessionMutex);
         activeSessions.erase(underlyingFd);
+        pendingChallenges.erase(underlyingFd);
     }
 
-    if (!isSyncConnection) {
-        SSL_shutdown(ssl);
-        SSL_free(ssl);
-        close(underlyingFd);
-    }
+    SSL_shutdown(ssl);
+    SSL_free(ssl);
+    close(underlyingFd);
 }

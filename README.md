@@ -1,6 +1,6 @@
 # 🌟 Secure Peer-to-Peer Distributed File Sharing System
 
-A robust, highly secure distributed peer-to-peer (P2P) file sharing system built in C++ featuring dual-tracker redundancy, chunked parallel downloads, rarest-first scheduling, and advanced cryptographic security protocols including SSL/TLS channels, zero-knowledge RSA Challenge-Response authentication, digital signatures, group-key management, and symmetric AES-256 chunk-level encryption.
+A peer-to-peer file sharing system built in C++ with one tracker, chunked parallel downloads, rarest-first scheduling, TLS channels, RSA challenge-response login, digital signatures, group-key management, and AES-256-CBC chunk encryption.
 
 ---
 
@@ -24,7 +24,7 @@ Repository: [https://github.com/Rama-Vaibhav/PEER-To-PEER-FILE-Sharing-System.gi
 
 The system consists of two primary components:
 
-* **Tracker** — A centralized metadata server that manages users, groups, and file-to-peer mappings. Two trackers run simultaneously for fault tolerance, synchronizing state via SYNC messages. Both trackers enforce network-level SSL/TLS and security features like brute-force lockout protection.
+* **Tracker** — One metadata server that manages users, groups, and file-to-peer mappings. Clients talk to this single tracker over TLS. There is no second tracker and no SYNC replication.
 * **Client** — A peer node that communicates with the tracker for metadata and directly with other peers for file transfers. Each client runs two threads: one for tracker communication and one as a peer server to serve file chunks to other peers. All peer-to-peer chunk transfers are wrapped in TLS and encrypted at the chunk level using AES-256.
 
 ---
@@ -32,7 +32,7 @@ The system consists of two primary components:
 ## 🔒 Security Architecture Highlights
 
 To ensure end-to-end privacy, authenticity, and authorization, this system incorporates several cutting-edge cryptographic features:
-* **TLS Channel Encryption:** All connections (client-to-tracker, tracker-to-tracker, and peer-to-peer) are wrapped using OpenSSL TLS.
+* **TLS Channel Encryption:** Client-to-tracker and peer-to-peer connections are wrapped using OpenSSL TLS.
 * **Challenge-Response Login:** User logins utilize a zero-knowledge RSA digital signature verification scheme. Plaintext passwords or hashes are never transmitted over the wire.
 * **Login Lockout Protection:** The tracker enforces account lockouts after 5 consecutive failed login attempts to prevent brute-forcing.
 * **Digital Signatures on Uploads:** Uploaded file hashes are signed with the uploader's private RSA key, guaranteeing authenticity and preventing tampering.
@@ -50,7 +50,7 @@ client/
   peer.cpp                  # Client main entry point
   client.h                  # Client header with shared declarations
   handleCommands.cpp        # Command parsing, RSA keys, and Challenge-Response login
-  connectionWithTracker.cpp # Tracker connection with dual-tracker failover over TLS
+  connectionWithTracker.cpp # Tracker connection over TLS
   downloadFileFromPeer.cpp  # Parallel chunked download engine & signature verifier
   peerDownloadHelpers.cpp   # Peer-to-peer download helpers & AES decryption
   peerUploadHelpers.cpp     # Peer-to-peer upload helpers & AES encryption
@@ -64,7 +64,7 @@ tracker/
   tracker.h                 # Tracker header with shared data structures
   handleClientCommands.cpp  # Command dispatcher, brute force protection, public keys
   handleDownload.cpp        # Download request handler & digital signature distributor
-  trackerConnection.cpp     # Peer-tracker sync connection management over TLS
+  trackerConnection.cpp     # Tracker listen socket and tracker_info.txt parsing
   trackerData.cpp           # Global data structure definitions
   passwordUtil.cpp          # Password hashing and salt helpers
   tlsUtil.cpp               # OpenSSL TLS context wrapping helper
@@ -91,27 +91,18 @@ certs/
   ```
 * **POSIX** system (Linux / macOS)
 
-### 1. Configure trackers (`tracker_info.txt`)
-Both the tracker and client directories must contain a `tracker_info.txt` file listing the IP addresses and ports of the trackers:
+### 1. Configure the tracker (`tracker_info.txt`)
+Both the tracker and client directories must contain a `tracker_info.txt` file with the single tracker address:
 ```text
 127.0.0.1
 8001
-127.0.0.1
-9001
 ```
 
-### 2. Starting the Trackers
-Start the dual trackers using their respective IDs:
+### 2. Starting the Tracker
 ```bash
-# Terminal 1 — Tracker 1
 cd tracker
 make clean && make
-./tracker tracker_info.txt 1
-
-# Terminal 2 — Tracker 2
-cd tracker
-make clean && make
-./tracker tracker_info.txt 2
+./tracker tracker_info.txt
 ```
 
 ### 3. Starting the Clients (Peers)
@@ -185,7 +176,7 @@ The interactive shell accepts the following command syntax (space-separated):
 
 ### 1. `create user <user_id> <password>`
 * **Existing Users:** If the `user_id` already exists, returns `"User already exists"`.
-* **Registration Success:** Hashes the password with SHA-256 + random salt (for backup tracker database verification), generates a 2048-bit RSA key pair, saves keys locally as `<user_id>_private.pem` and `<user_id>_public.pem`, and sends the public key to the tracker.
+* **Registration Success:** Hashes the password with SHA-256 and a random salt, generates a 2048-bit RSA key pair, saves keys locally as `<user_id>_private.pem` and `<user_id>_public.pem`, and sends the public key to the tracker.
 
 ### 2. `login <user_id> <password>`
 * **Active Session Check:** If the current client terminal session already has a logged-in user, returns `"You are already logged in as ... Please logout first"`.
@@ -293,7 +284,6 @@ struct FileInfo {
 |---|---|---|
 | **Tracker Listener Thread** | Run continuously | Listens on the tracker port for incoming client sockets |
 | **Tracker Worker Thread (per client)** | Per socket connection | Reads commands, parses, and executes database mutations over TLS |
-| **Tracker Sync Thread** | Run continuously | Keeps trackers synchronized (SYNC messages) |
 | **Peer Server Thread** | Client runtime | Listens for chunk requests from other clients, encrypting chunks with AES-256 |
 | **Download Worker Pool** | Per file download | Spawns parallel worker threads (up to 4) downloading chunks concurrently |
 

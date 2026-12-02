@@ -32,8 +32,8 @@ SSL_CTX* initClientSSLCtx(const string& caPath) {
         exit(EXIT_FAILURE);
     }
 
-    // Don't enforce strict verification for self-signed certs in dev
-    SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, nullptr);
+    // Reject any certificate that is not signed by certs/ca.crt.
+    SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, nullptr);
 
     cout << "\033[32m[TLS] Client SSL context initialized\033[0m" << endl;
     return ctx;
@@ -88,13 +88,20 @@ SSL* acceptSSL(SSL_CTX* ctx, int clientFd) {
 }
 
 // Wrap connected socket fd in SSL for client side
-SSL* connectSSL(SSL_CTX* ctx, int sockFd) {
+SSL* connectSSL(SSL_CTX* ctx, int sockFd, const string &expectedHost) {
     SSL* ssl = SSL_new(ctx);
     if (!ssl) {
         ERR_print_errors_fp(stderr);
         return nullptr;
     }
     SSL_set_fd(ssl, sockFd);
+    if (!expectedHost.empty()) {
+        // The name must appear in the certificate SAN (localhost or 127.0.0.1 for the lab cert).
+        if (SSL_set1_host(ssl, expectedHost.c_str()) != 1) {
+            SSL_free(ssl);
+            return nullptr;
+        }
+    }
 
     if (SSL_connect(ssl) <= 0) {
         ERR_print_errors_fp(stderr);

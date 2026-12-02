@@ -43,7 +43,7 @@ bool removePeerFromFile(const string& groupid, const string& fileName, const str
 
 
 // when this function received command for getting the file details then it will build the response and send it to the tracker
-void handleDownload (string cmd, const string &message, SSL* ssl, bool isSync) {
+void handleDownload (string cmd, const string &message, SSL* ssl) {
     std::smatch m;
     static const std::regex rx(R"(^\s*download_file\s+(\S+)\s+(".*?"|\S+)\s*(.*?)\s*$)");
     // Groups:
@@ -53,7 +53,7 @@ void handleDownload (string cmd, const string &message, SSL* ssl, bool isSync) {
 
     if (!std::regex_search(message, m, rx) || m.size() < 3) {
         // Send usage message back to client and return from applyCommand
-        if (!isSync) sslSend(ssl, "Usage: download_file <group_id> <file_name> <destination_path>\n");
+        sslSend(ssl, "Usage: download_file <group_id> <file_name> <destination_path>\n");
         return;
     }
 
@@ -69,7 +69,7 @@ void handleDownload (string cmd, const string &message, SSL* ssl, bool isSync) {
 
     // ensure logged in and a member (for non-sync)
     string currentUserId;
-    if (!isSync) {
+    
         int sslFd = SSL_get_fd(ssl);
         lock_guard<mutex> sl(sessionMutex);
         auto sessionIt = activeSessions.find(sslFd);
@@ -78,7 +78,7 @@ void handleDownload (string cmd, const string &message, SSL* ssl, bool isSync) {
             return;
         }
         currentUserId = sessionIt->second;
-    }
+    
 
     // validate group and membership
     {
@@ -87,7 +87,7 @@ void handleDownload (string cmd, const string &message, SSL* ssl, bool isSync) {
             sslSend(ssl, "Group does not exist: " + groupId + "\n");
             return;
         }
-        if (!isSync && groupMembers[groupId].count(currentUserId) == 0) {
+        if (groupMembers[groupId].count(currentUserId) == 0) {
             sslSend(ssl, "You are not a member of group: " + groupId + "\n");
             return;
         }
@@ -132,6 +132,10 @@ void handleDownload (string cmd, const string &message, SSL* ssl, bool isSync) {
     if (!uploaderPubKeyHex.empty()) {
         resp << "UPLOADER_PUBKEY " << uploaderPubKeyHex << "\n";
     }
+    for (int i = 0; i < fileInfoCopy.numChunks; ++i) {
+        string pieceHash = (i < (int)fileInfoCopy.pieceShaHex.size()) ? fileInfoCopy.pieceShaHex[i] : "";
+        resp << "PIECE " << i << " " << (pieceHash.empty() ? "NONE" : pieceHash) << "\n";
+    }
 
     // Emit PEER lines from peerToChunks mapping
     for (const auto &peerEntry : fileInfoCopy.peerToChunks) {
@@ -158,7 +162,7 @@ void handleDownload (string cmd, const string &message, SSL* ssl, bool isSync) {
 
     resp << "END\n";
     string respStr = resp.str();
-    if (!isSync) {
+    
         sslSend(ssl, respStr);
-    }
+    
 }

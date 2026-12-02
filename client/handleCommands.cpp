@@ -18,10 +18,13 @@ map<string, DownloadStatus> downloads;
 /********************************************************************************************************
                 Function to handle the sending of command from the client
 ********************************************************************************************************/
-void sendCommands(SSL* trackerSSL, const string &clientIP, int clientPort, const string &trackerIP1, int trackerPort1, const string &trackerIP2, int trackerPort2) {
+void sendCommands(SSL* trackerSSL, const string &clientIP, int clientPort, const string &trackerIP, int trackerPort) {
     string command;
     bool pendingFilehash = false;
     string pendingHashCmd;
+    vector<string> pendingPieceHashes;
+    string pendingPieceGroup;
+    string pendingPieceFile;
     while (true) {
         cout << "\033[33m>>\033[0m " << flush;
         if (!getline(cin, command)) {
@@ -117,58 +120,16 @@ void sendCommands(SSL* trackerSSL, const string &clientIP, int clientPort, const
                 continue;
             }
 
-            // Step A: Send login_challenge <userid>
-            string challengeCmd = "login_challenge " + userid;
-            if (SSL_write(trackerSSL, challengeCmd.c_str(), challengeCmd.size()) <= 0) {
+            // Password is checked by the tracker over the verified TLS session.
+            // The RSA private key is not the login secret.
+            string loginCmd = "login " + userid + " " + password + " " + clientIP + " " + to_string(clientPort) + "\n";
+            if (SSL_write(trackerSSL, loginCmd.c_str(), loginCmd.size()) <= 0) {
                 cerr << "SSL_write failed" << endl;
                 continue;
             }
 
             char buf[4096];
             int bytes = SSL_read(trackerSSL, buf, sizeof(buf) - 1);
-            if (bytes <= 0) {
-                cerr << "[Client] Lost connection to tracker" << endl;
-                continue;
-            }
-            string challReply(buf, bytes);
-            
-            if (challReply.rfind("CHALLENGE ", 0) != 0) {
-                cout << "\033[34m[Tracker]\033[0m " << challReply << flush;
-                continue;
-            }
-
-            string challengeHex = challReply.substr(10);
-            if (!challengeHex.empty() && challengeHex.back() == '\n') challengeHex.pop_back();
-
-            // Step B: Load private key
-            string privPath = "keys/" + userid + "_private.pem";
-            FILE* f = fopen(privPath.c_str(), "r");
-            if (!f) {
-                cout << "Error: Private key not found at " << privPath << ". Did you register on this machine?" << endl;
-                continue;
-            }
-            string privateKeyPEM;
-            char keyBuf[256];
-            while (fgets(keyBuf, sizeof(keyBuf), f)) {
-                privateKeyPEM += keyBuf;
-            }
-            fclose(f);
-
-            // Step C: Sign challenge
-            string signatureHex = signMessage(challengeHex, privateKeyPEM);
-            if (signatureHex.empty()) {
-                cout << "Error: Failed to sign the login challenge" << endl;
-                continue;
-            }
-
-            // Step D: Send login_response <userid> <signature_hex> <ip> <port>
-            string respCmd = "login_response " + userid + " " + signatureHex + " " + clientIP + " " + to_string(clientPort);
-            if (SSL_write(trackerSSL, respCmd.c_str(), respCmd.size()) <= 0) {
-                cerr << "SSL_write failed" << endl;
-                continue;
-            }
-
-            bytes = SSL_read(trackerSSL, buf, sizeof(buf) - 1);
             if (bytes > 0) {
                 string reply(buf, bytes);
                 cout << "\033[34m[Tracker]\033[0m " << reply << flush;
@@ -389,6 +350,7 @@ void sendCommands(SSL* trackerSSL, const string &clientIP, int clientPort, const
             command = "upload_file " + groupid + " " + fileName + " " + to_string(fileSize)
                     + " " + to_string(numChunks) + " " + clientIP + " " + to_string(clientPort);
 
+            vector<string> pieceHexes = sha1_hex_of_pieces(filePath, (size_t)chunkSize);
             string fullHex = sha1_hex_of_file(filePath);
             if (!fullHex.empty()) {
                 string signatureHex = "";
@@ -410,7 +372,10 @@ void sendCommands(SSL* trackerSSL, const string &clientIP, int clientPort, const
                     signatureHex = "NONE";
                 }
 
-                pendingHashCmd  = "upload_filehash " + groupid + " " + fileName + " " + fullHex + " " + signatureHex;
+                pendingHashCmd  = "upload_filehash " + groupid + " " + fileName + " " + fullHex + " " + signatureHex + "\n";
+                pendingPieceHashes = pieceHexes;
+                pendingPieceGroup = groupid;
+                pendingPieceFile = fileName;
                 pendingFilehash = true;
             } else {
                 pendingHashCmd.clear();
@@ -517,9 +482,9 @@ void sendCommands(SSL* trackerSSL, const string &clientIP, int clientPort, const
             SSL_shutdown(trackerSSL);
             SSL_free(trackerSSL);
             close(fd);
-            trackerSSL = connectToTrackerSSL(trackerIP1, trackerPort1, trackerIP2, trackerPort2);
+            trackerSSL = connectToTrackerSSL(trackerIP, trackerPort);
             if (!trackerSSL) {
-                cerr << "\033[31m[Client] Could not reconnect to any tracker, exiting\033[0m" << endl;
+                cerr << "\033[31m[Client] Could not reconnect to the tracker, exiting\033[0m" << endl;
                 break;
             } else {
                 cout << "\033[32m[Client] Reconnected to tracker (TLS)!\033[0m" << endl;
@@ -530,26 +495,34 @@ void sendCommands(SSL* trackerSSL, const string &clientIP, int clientPort, const
         string reply(buffer, bytes);
         cout << "\033[34m[Tracker]\033[0m " << reply << flush;
 
-        if (pendingFilehash && !pendingHashCmd.empty()) {
-            if (reply.find("ERROR") == std::string::npos) {
+        if (pendingFilehash && reply.find("ERROR") == std::string::npos) {
+            if (!pendingHashCmd.empty()) {
                 if (SSL_write(trackerSSL, pendingHashCmd.c_str(), pendingHashCmd.size()) <= 0) {
                     cerr << "SSL_write failed (upload_filehash)" << endl;
                 } else {
-                    // Try non-blocking read for the hash upload response
-                    // Set socket to non-blocking temporarily
-                    int fd = SSL_get_fd(trackerSSL);
-                    int flags = fcntl(fd, F_GETFL, 0);
-                    fcntl(fd, F_SETFL, flags | O_NONBLOCK);
                     int n2 = SSL_read(trackerSSL, buffer, sizeof(buffer));
-                    fcntl(fd, F_SETFL, flags);  // restore blocking mode
                     if (n2 > 0) {
-                        std::string r2(buffer, n2);
-                        cout << "\033[34m[Tracker]\033[0m " << r2 << flush;
+                        cout << "\033[34m[Tracker]\033[0m " << string(buffer, n2) << flush;
                     }
                 }
             }
-            pendingFilehash = false;
-            pendingHashCmd.clear();
+            for (size_t i = 0; i < pendingPieceHashes.size(); ++i) {
+                string pieceCmd = "upload_piecehash " + pendingPieceGroup + " " + pendingPieceFile
+                    + " " + to_string(i) + " " + pendingPieceHashes[i] + "\n";
+                if (SSL_write(trackerSSL, pieceCmd.c_str(), pieceCmd.size()) <= 0) {
+                    cerr << "SSL_write failed (upload_piecehash)" << endl;
+                    break;
+                }
+                int n2 = SSL_read(trackerSSL, buffer, sizeof(buffer));
+                if (n2 > 0) {
+                    string r2(buffer, n2);
+                    cout << "\033[34m[Tracker]\033[0m " << r2 << flush;
+                    if (r2.find("ERROR") != string::npos) break;
+                }
+            }
         }
+        pendingFilehash = false;
+        pendingHashCmd.clear();
+        pendingPieceHashes.clear();
     }
 }

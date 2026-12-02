@@ -44,13 +44,11 @@ int main(int argc, char* argv[]) {
       Extracting the tracker info from tracker_info.txt, connecting to the tracker and sending commands to the tracker
     *********************************************************************************************************************/
     // we will read the details of the first tracker from the file names tracker_info.txt
-    string trackerIP1;
-    string trackerIP2;
-    int trackerPort1 = 0;
-    int trackerPort2 = 0;
+    string trackerIP;
+    int trackerPort = 0;
 
     string tracker_info = argv[2];
-    if (!extractTrackerInfo(tracker_info, trackerIP1, trackerPort1, trackerIP2, trackerPort2)) {
+    if (!extractTrackerInfo(tracker_info, trackerIP, trackerPort)) {
         cerr << "Failed to load tracker info" << endl;
         return -1;
     }
@@ -69,16 +67,16 @@ int main(int argc, char* argv[]) {
     g_peerServerSSLCtx = initPeerServerSSLCtx(certPath, keyPath);
 
     // Connect to tracker with TLS
-    SSL* trackerSSL = connectToTrackerSSL(trackerIP1, trackerPort1, trackerIP2, trackerPort2);
+    SSL* trackerSSL = connectToTrackerSSL(trackerIP, trackerPort);
     if (!trackerSSL) {
-        cerr << "\033[31mFailed to establish TLS connection to any tracker!\033[0m" << endl;
+        cerr << "\033[31mFailed to establish TLS connection to the tracker!\033[0m" << endl;
         return -1;
     }
 
     // Thread 1 - Peer as client (talk to tracker)
     // this will send the commands from client to the tracker and this is its complete task of just sending the commands
     // this thread is for client to communicate with the client
-    thread trackerThread(sendCommands, trackerSSL, clientIP, clientPort, trackerIP1, trackerPort1, trackerIP2, trackerPort2);
+    thread trackerThread(sendCommands, trackerSSL, clientIP, clientPort, trackerIP, trackerPort);
 
     // Thread 2 - Peer as server (serve files to other peers)
     // this will listen to the connections from other clients 

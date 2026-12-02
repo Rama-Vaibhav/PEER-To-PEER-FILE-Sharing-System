@@ -1,5 +1,6 @@
 #include <openssl/sha.h>
 #include <string>
+#include <vector>
 #include <sstream>
 #include <iomanip>
 #include <cstddef>  
@@ -46,4 +47,27 @@ string sha1_hex_of_file(const string& path) {
         out[2*i+1] = HEX[(md[i])      & 0xF];
     }
     return out;
+}
+
+vector<string> sha1_hex_of_pieces(const string& path, size_t pieceSize) {
+    vector<string> hashes;
+    if (pieceSize == 0) return hashes;
+    int fd = open(path.c_str(), O_RDONLY);
+    if (fd < 0) return hashes;
+
+    vector<unsigned char> buf(pieceSize);
+    while (true) {
+        size_t got = 0;
+        while (got < pieceSize) {
+            ssize_t n = read(fd, buf.data() + got, pieceSize - got);
+            if (n < 0) { close(fd); return {}; }
+            if (n == 0) break;
+            got += (size_t)n;
+        }
+        if (got == 0) break;
+        hashes.push_back(sha1_hex_buffer(buf.data(), got));
+        if (got < pieceSize) break;
+    }
+    close(fd);
+    return hashes;
 }

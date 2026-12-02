@@ -1,0 +1,316 @@
+\documentclass[11pt,a4paper]{report}
+\usepackage[margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{enumitem}
+\usepackage{hyperref}
+\usepackage{amsmath}
+\hypersetup{colorlinks=true,linkcolor=black,urlcolor=blue!50!black}
+\setlist[itemize]{nosep,leftmargin=1.4em}
+\setlist[enumerate]{nosep,leftmargin=1.5em}
+\newcommand{\code}[1]{\texttt{#1}}
+\title{Peer-to-Peer File Sharing\\[0.35em]\large Study notes for the system as it runs}
+\author{Chinta Phanirama Vaibhav\\IIIT Hyderabad}
+\date{December 2026}
+\begin{document}
+\maketitle
+\begin{abstract}
+\noindent
+These notes describe the program in this repository. Read them as the explanation of the running system. The last chapter is the list of tradeoffs and the things the system does not protect. That chapter is part of the explanation, not an appendix to skip.
+\end{abstract}
+\tableofcontents
+
+\chapter{What the system is}
+
+Users form groups and share files with other members of a group. File bytes stay on the clients. One tracker remembers users, groups, file names, sizes, hashes, and which logged-in peer can serve which piece. A download asks the tracker for that metadata, then copies 512\,KB pieces directly from those peers.
+
+The tracker exists because a new client does not know who has the file. The file does not go through the tracker because a 1\,GB file would make the tracker the bottleneck, and because the assignment is peer-to-peer.
+
+There is one tracker process. The course assignment asked for two trackers that stay in sync and keep working if one of them dies. This system does not do that. Chapter~\ref{ch:tradeoffs} says what that choice costs.
+
+Each client is two servers in one process. One connection talks to the tracker and reads terminal commands. Another socket listens on the client's own port and serves pieces to other clients.
+
+\chapter{How to run it}
+
+Both \code{tracker/tracker\_info.txt} and \code{client/tracker\_info.txt} contain one address:
+
+\begin{verbatim}
+127.0.0.1
+8001
+\end{verbatim}
+
+\begin{verbatim}
+cd tracker && make && ./tracker tracker_info.txt
+cd client && make && ./client 127.0.0.1:9000 tracker_info.txt
+\end{verbatim}
+
+A second client uses a different port, for example \code{127.0.0.1:9002}. Two processes cannot bind the same port. The tracker console accepts \code{quit}.
+
+Certificates live in \code{certs/}. \code{ca.crt} is the authority the client trusts. \code{server.crt} is what the tracker and every peer server present. The certificate's subject alternative name covers \code{localhost} and \code{127.0.0.1}. A client that dials some other IP will reject the handshake, because the name it dialed is not in the certificate.
+
+\chapter{Architecture}
+
+\begin{center}
+\begin{tabular}{llp{8.2cm}}
+\toprule
+Piece & Where it lives & What it holds \\
+\midrule
+Tracker & one process, port 8001 & users, password hashes, sessions, groups, file metadata, piece hashes, seeder addresses \\
+Client command loop & one thread & the terminal, and the TLS connection to the tracker \\
+Client seeder & one listening socket, plus one thread per request & local file paths, and the bytes of pieces it is allowed to serve \\
+Download workers & up to 4 threads, for one download & a queue of piece indexes, writes into the destination with \code{pwrite} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Metadata arrows go between each client and the tracker. Piece arrows go from seeder to downloader. There is no second tracker and no sync channel.
+
+The tracker maps, each under its own mutex:
+
+\begin{itemize}
+  \item \code{usersInfo}: user id, salt, PBKDF2 hash, failed-attempt count, lock time, listen IP and port, logged-in flag, RSA public key.
+  \item \code{activeSessions}: socket fd to user id. The session is the connection. There is no session cookie in the command text.
+  \item \code{groupOwners}, \code{groupMembers}, \code{groupJoinRequests}.
+  \item \code{groupKeys}: group id, then user id, to that user's encrypted copy of the AES group key.
+  \item \code{fileTable}: group id, then file name, to size, piece count, full-file SHA-1, per-piece SHA-1, signature, and which \code{ip:port} has which piece.
+\end{itemize}
+
+All of that is in memory. If the tracker process exits, accounts, groups, and file listings are gone. Clients must register again.
+
+The client keeps what the tracker does not: the path of each file this process can serve, the download progress bitmap, the decrypted AES group keys, and the RSA private key file under \code{keys/}.
+
+\chapter{One file, from upload to download}
+
+\section{Account and group}
+
+\code{create user alice secret1} generates a 2048-bit RSA key pair, stores the private key in \code{keys/alice\_private.pem}, and sends the user id, the password, and the public key to the tracker. The tracker draws a random salt and stores PBKDF2-HMAC-SHA256 of the password. It does not store the password. The hash uses 100\,000 iterations. Two users with the same password get different hashes because the salts differ.
+
+\code{login alice secret1} sends the user id and the password over the TLS connection, plus the client's listen port. The tracker:
+
+\begin{enumerate}
+  \item Refuses if this socket is already logged in.
+  \item Returns ``user does not exist'' if the name is unknown. It does not lock unknown names.
+  \item If there have been 5 failures and fewer than 300 seconds have passed, it returns locked and does not check the password.
+  \item Otherwise it hashes the candidate with the stored salt and compares with \code{CRYPTO\_memcmp}, which does not stop at the first differing byte.
+  \item On failure it increments the counter. On success it clears the counter, marks the user logged in, stores the IP taken from the socket (not the IP string in the command) and the listen port from the command, and binds this socket fd to the user.
+\end{enumerate}
+
+The RSA private key is not the login secret. Copying \code{alice\_private.pem} does not log you in. Knowing the password does.
+
+\code{create group g1} requires a session. The caller becomes owner and the first member. The owner generates a random 256-bit AES key, encrypts it with the owner's RSA public key, and the tracker stores that ciphertext. The tracker does not have the private key, so it cannot read the group key from that ciphertext.
+
+\code{join group g1} adds the user to the pending set. \code{accept request g1 bob} is owner-only. The owner's client decrypts the group key with the owner's private key, encrypts it with Bob's public key, and uploads that ciphertext with the accept. Bob later fetches his own ciphertext and decrypts it locally.
+
+\section{Upload}
+
+\code{upload file g1 /path/song.mp3} does not send the file bytes.
+
+\begin{enumerate}
+  \item The client takes the base name. The directory is not stored.
+  \item It reads the file in 512\,KB steps and SHA-1s each step, including a short last piece. It also SHA-1s the whole file and signs that hex string with the uploader's RSA private key.
+  \item It sends \code{upload\_file} with the group, the base name, the size, the piece count, and the listen address. The tracker checks the session and membership, then records this client as a seeder of every piece.
+  \item It sends \code{upload\_filehash} with the full-file SHA-1 and the signature.
+  \item It sends one \code{upload\_piecehash} per piece: group, file, index, 40 hex characters. The tracker accepts this only from the logged-in uploader, only for a registered file, only for an in-range index, and only once. A second, different hash for the same index is rejected.
+\end{enumerate}
+
+Those piece hashes are the values a downloader will trust. A seeder does not get to choose them later.
+
+\section{Download and rarest-first}
+
+\code{download file g1 song.mp3 /tmp/song.mp3} asks the tracker for \code{download\_file}. A non-member gets an error and no peer list. A member receives:
+
+\begin{itemize}
+  \item \code{FILEINFO} with name, size, piece count, full-file SHA-1, uploader id, and signature.
+  \item \code{PIECE i <hex>} for every piece. \code{NONE} means the uploader never registered that hash. The downloader will reject the piece.
+  \item \code{PEER ip port 0,1,4} lines.
+  \item \code{END}.
+\end{itemize}
+
+The client also fetches its encrypted group key if it does not already have it, and decrypts it with its RSA private key.
+
+Piece order is rarest-first. For each piece the client counts how many of the returned peers have it, and sorts by that count, smallest first. If two pieces are equally rare, the lower index comes first. Up to four worker threads pull from that list. When only one person has the whole file, every count is 1, so the tie-break downloads piece 0, then 1, then 2. Rarest-first changes the order only when different peers hold different pieces. The point is to fetch a piece that almost nobody has before the only seeder of that piece disconnects.
+
+For each piece the worker connects to a peer, over TLS, and sends \code{REQUEST\_CHUNK}. The seeder seeks to \code{index * 512KB}, reads at most 512\,KB, encrypts that buffer with AES-256-CBC under the group key, and sends a header plus the ciphertext. The header includes a hash computed by the seeder. The downloader ignores that hash as an authority. It decrypts, SHA-1s the plaintext, and compares it to the \code{PIECE} line from the tracker. A mismatch, a missing hash, or a dead peer means try the next peer that has the same index. The piece is not marked done.
+
+The ciphertext length in the header must be between 1 and \(512\,\mathrm{KB}+16\) bytes. AES-CBC padding adds at most one 16-byte block. A larger number is rejected before any buffer of that size is allocated.
+
+Workers write with \code{pwrite} at a fixed offset, so they do not share a file position. After every piece matches, the client SHA-1s the whole file and compares it to the tracker file hash, and checks the uploader's RSA signature on that hash using the public key the tracker sent. Only then does it tell the tracker that this client is now a seeder.
+
+\code{show downloads} is local. \code{[C]} means complete, \code{[F]} means failed, \code{[I]} means in progress. The assignment only names the completed form.
+
+\code{logout} clears the session, forgets the listen address, and removes that peer from seeder lists. Closing the socket does the session cleanup on the tracker when \code{SSL\_read} returns end of stream. A crash never sends \code{logout}, so that close path matters.
+
+\chapter{Commands}
+
+The terminal accepts the assignment's spaced form (\code{create user}). The client turns that into an underscored command before writing it.
+
+\begin{center}
+\begin{tabularx}{\textwidth}{lX}
+\toprule
+Command & What must be true, and what happens if it is not \\
+\midrule
+\code{create user} & Name must be new. Otherwise ``user already exists.'' Password is hashed before it is stored. \\
+\code{login} & Password must match. Fifth failure locks the account for 5 minutes. Unknown user is not locked. \\
+\code{create group} & Must be logged in. Group id must be new. \\
+\code{list groups} & Must be logged in. Lists every group, not only the caller's groups. \\
+\code{join group} & Group must exist. Caller must not already be a member or already pending. \\
+\code{list requests} & Caller must be the owner. \\
+\code{accept request} & Caller must be the owner, and the user must be pending. Moves them into the member set and stores their encrypted group key. \\
+\code{leave group} & Must be a member. If the owner leaves and others remain, ownership moves to one remaining member. If nobody remains, the group is deleted. \\
+\code{upload file} & Must be a member. Registers metadata and this peer as a seeder. Then registers the file hash and each piece hash. \\
+\code{list files} & Must be a member. \\
+\code{download file} & Must be a member. Returns peers and the hashes stored at upload. \\
+\code{stop share} & Removes this peer from that file. Does not delete the file on disk. \\
+\code{logout} & Clears the session and the seeder addresses. \\
+\code{show downloads} & Answered on the client. No tracker message. \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\chapter{Sockets, threads, and TCP}
+
+\code{socket} creates a TCP endpoint and returns a file descriptor, an integer index into this process's table of open files. \code{bind} attaches it to an address. \code{listen} marks it passive. \code{accept} returns a new fd for one connection and leaves the listening fd open. The tracker reads commands from the accepted fd, never from the listening fd. \code{connect} is the client side of the handshake.
+
+\code{send} and \code{recv}, and \code{SSL\_read} and \code{SSL\_write}, move bytes on a stream. One call can return fewer bytes than were requested. Two writes can arrive in one read. A return of 0 means the peer closed. The piece body is safe because the receiver loops until it has exactly the length named in the header, and it refuses a length above the cap. Tracker commands are still mostly ``one write, one read.'' A command that arrived split across two reads can be parsed short. That limit is in Chapter~\ref{ch:tradeoffs}.
+
+Threads:
+
+\begin{itemize}
+  \item The tracker accept loop lives for the process. Each connection gets a detached thread.
+  \item The client command thread owns the tracker TLS object. Download code also writes that same object when it asks for the group key and when it reports a finished download. Two threads must not call \code{SSL\_write} on it at the same time. During a download the command thread is blocked inside the download function, so it is not also reading the terminal. That is why it works. It is not a general rule that the socket is free for any thread.
+  \item Seeder requests are detached threads. Each one closes its own socket.
+  \item Download workers are joined, so the full-file hash runs only after they finish.
+\end{itemize}
+
+\code{std::lock\_guard} unlocks when the function returns, including in the middle. The maps are safe only if every read and write takes the same mutex. Do not hold a mutex across a network read. The peer is slow, and every other command waits.
+
+\chapter{Security that is actually in the program}
+
+\section{TLS checks the certificate}
+
+The client loads \code{ca.crt} and sets \code{SSL\_VERIFY\_PEER}. It also sets the hostname to the IP it dialed. OpenSSL accepts the connection only if the certificate chains to that CA and the dialed name is in the certificate. A stranger who generates their own certificate cannot finish the handshake, so they do not see the password or the group key. Tracker and peers both present \code{server.crt}.
+
+This stops a machine on the path that does not have the lab server key. It does not stop someone who copies \code{certs/server.key} from the repository. The key is on disk next to the code. Treat that as a lab key, not as a production secret.
+
+\section{The password is what login checks}
+
+The password crosses the network once, inside the verified TLS session, at \code{create user} and at \code{login}. The tracker stores salt and PBKDF2-HMAC-SHA256, 100\,000 iterations, 32-byte output. Comparison is constant-time. Five failures lock the account for 300 seconds, and a correct password during the lock is still rejected.
+
+A stolen tracker memory image does not contain the password. It contains a slow hash. Guessing \code{secret1} offline is still possible. Guessing a long password is expensive. The lockout does not help the offline attacker. It only slows guesses against the live tracker.
+
+The tracker log prints \code{login alice} and does not print the password.
+
+\section{Piece integrity uses the upload-time hash}
+
+At upload, the client hashes each piece and the tracker stores those digests. At download, the client hashes what it decrypted and compares. The hash in the seeder's chunk header is not the expected value. A seeder who sends different bytes, and who honestly hashes those different bytes, still fails, because the tracker holds the original digest.
+
+SHA-1 is not encryption. Anyone who receives the piece can read it after they have the group key. SHA-1 also has published collision attacks. It detects corruption and a casual substitution. It is the hash the assignment required. A collision-resistant choice would be SHA-256. The compare-and-retry logic would stay the same.
+
+The full-file SHA-1 and the RSA signature run after assembly. The signature is checked with the public key included in the tracker response. That catches a peer who changed bytes without changing the tracker record. It does not catch a tracker that replaces the hash, the public key, and the signature together. The piece hashes have the same dependency: they are trustworthy if the tracker is trustworthy.
+
+\section{The size cap}
+
+A chunk header that claims a ciphertext of gigabytes used to make the downloader allocate that buffer. The cap is \(512\,\mathrm{KB}+16\). Over the cap, the connection is dropped and the piece is tried from another peer if one exists.
+
+\section{What the group key is for}
+
+Pieces are encrypted with AES-256-CBC under a key that members can decrypt and the tracker cannot, unless the tracker also has a member's private key. The encryption hides piece bytes from a party who can see the TLS payload and does not have the group key. On the current path, TLS already hides those bytes from the network. The group key still matters for a party who is allowed to terminate TLS and is not a member. A member has the key. Encryption does not stop a member from reading or leaking the file.
+
+CBC has no authentication tag. A modified ciphertext is caught by the piece hash after decryption, or by a padding failure. ChaCha20-Poly1305 and AES-GCM would reject the ciphertext before producing plaintext. They are not a stronger AES. They are a different mode. They are not what this program uses.
+
+\chapter{Interview answers}
+
+\textbf{Sixty seconds.}
+This is a C++ peer-to-peer file sharing system with one tracker. The tracker stores users, groups, and file metadata. Files move in 512\,KB pieces directly between clients. Login sends the password over TLS, and the tracker checks a salted PBKDF2 hash. Five failures lock the account for five minutes. The client checks the tracker and peer certificate against our CA. On upload, the client hashes every piece with SHA-1 and the tracker stores those hashes. On download, a piece is accepted only if it matches that stored hash. The download fetches rarer pieces first, with up to four workers. If the tracker dies, discovery stops. If a peer lies about the bytes, the stored hash catches it, as long as the tracker itself was honest when it stored the hash.
+
+\textbf{Why one tracker?}
+The assignment uses two, so the service can survive one tracker dying. Two trackers mean every update is a distributed write, and a tracker that was offline needs a full copy when it returns. I kept one map in one process, with the check and the insert under the same mutex. I gave up survival of a tracker crash.
+
+\textbf{Why rarest-first?}
+A piece only one peer has will fail the download if that peer leaves and I saved it for last. With a single full seeder the counts are equal, so the order falls back to increasing index.
+
+\textbf{Does SHA-1 give confidentiality?}
+No. It is a digest. The group key and TLS hide bytes. SHA-1 only detects change, and only against a hash the attacker cannot rewrite.
+
+\textbf{Can a malicious peer send a wrong piece that still verifies?}
+Not against the tracker-stored piece hash, unless they can find a SHA-1 collision. They can send the original piece. That is allowed. The hash in their own header is ignored.
+
+\textbf{What if the tracker is compromised?}
+Metadata is attacker-controlled: membership, peer lists, and hashes. Passwords are not recoverable in one step. File bytes are not on the tracker, but the attacker can point downloads at themselves and publish hashes of a bad file. Clients will accept that file.
+
+\textbf{What if a client dies mid-download?}
+Finished pieces stay at their offsets. Missing pieces are retried from another seeder. The client is not registered as a seeder unless the full-file hash matches. This program does not resume a partial file. A new download starts over.
+
+\textbf{What if someone knows the seeder port but is not in the group?}
+The tracker will not give them the peer list. The seeder itself does not check membership. Someone who already learned the address and the file name can request the piece. They still need the group key to decrypt it. A former member who kept the key can decrypt, because leave does not rotate the key. Chapter~\ref{ch:tradeoffs} is the honest place this belongs.
+
+\chapter{Tradeoffs and limits}
+\label{ch:tradeoffs}
+
+These are the decisions and the holes. They are part of the design, and they are the answers to ``what would you change?''
+
+\begin{center}
+\begin{tabularx}{\textwidth}{lX}
+\toprule
+Choice or limit & What it means \\
+\midrule
+One tracker, memory only &
+A crash forgets users and files. Discovery stops while it is down. Two trackers would survive one death and would require a sync protocol I would have to explain under partition. I chose the smaller story. \\
+Assignment asked for SHA-1 &
+Piece and file hashes are SHA-1. Casual corruption is caught. A funded collision is not the threat I claim to stop. SHA-256 would be the drop-in replacement. \\
+Password inside TLS, not a signed nonce &
+Login matches the command the user types. It depends on the certificate check. If verification were off, the password would be visible to a man in the middle. Verification is on. \\
+PBKDF2, 100\,000 iterations, not Argon2 &
+Argon2 is a better password hash and needs another library. PBKDF2 is slow enough to explain and is already in OpenSSL. A single SHA-256 would have been too fast. \\
+Lockout is per account &
+It slows online guessing and it also lets an attacker lock one known account for five minutes. It does nothing to an offline attacker who copied the hash. \\
+Passwords cannot contain spaces &
+The command is split on whitespace. \\
+Lab certificate and \code{server.key} in the tree &
+Every peer presents the same certificate. Verification proves ``signed by our CA and the name matches,'' not ``this particular user.'' Anyone with the server key can impersonate the tracker or a peer. \\
+Certificate names &
+The cert covers \code{localhost} and \code{127.0.0.1}. Another IP fails the handshake. That is correct for this cert, and it is awkward on a real LAN. \\
+AES-256-CBC, no tag &
+Confidentiality of the piece under the group key, without ciphertext authentication. The piece hash is what detects a modified body. An AEAD such as AES-GCM or ChaCha20-Poly1305 would check integrity before decrypting. I did not add a second cipher on top of a hash that already does that job. \\
+RSA wrapping of the group key &
+Members can decrypt the key. The tracker stores ciphertext. The encrypt call uses OpenSSL's default RSA padding, which is PKCS\#1 v1.5, not OAEP. OAEP would be the padding I would set if I changed this. \\
+No key rotation on leave &
+A removed member who saved the AES key can still decrypt pieces they can obtain. Rotation means a new key, re-encrypted to whoever remains, and it does not hide pieces they already downloaded. \\
+Seeder does not check the requester &
+Hiding the address is not an access check. A token that the seeder asks the tracker to validate would close this. A member can still copy the file out of band. No cryptographic mechanism stops that, because the member is allowed to read it. \\
+Piece hashes trust the tracker &
+They stop a lying peer. They do not stop a lying tracker. \\
+TCP command framing &
+Piece bodies are length-checked and read in a loop. Tracker commands are not length-prefixed. A partial read can split a command. A 4-byte length in front of every control message is the fix. \\
+No resume, no persistence, no NAT traversal &
+A failed large download starts over. A restarted tracker is empty. A client behind NAT may have an address other peers cannot dial. \code{getpeername} supplies the IP so the client cannot advertise someone else's host. The listen port still comes from the client, because the tracker connection's source port is not the seeder port. \\
+\code{system("mkdir -p keys")} &
+The assignment forbids \code{system}. The private-key directory is created that way. \code{mkdir} from \code{sys/stat.h} is the replacement. The private key file is not encrypted. Whoever can read it can decrypt group keys for that user. They still cannot log in without the password. \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+If there is time to change more code, the order is: length-prefix the tracker commands, stop using \code{system}, set RSA-OAEP, rotate the group key when a member leaves, and make the seeder check a short-lived token with the tracker. A second cipher is not ahead of those.
+
+The sentence to defend in a hard interview is this one. The piece hash stops a lying peer if the tracker stored the original hash and is still honest. TLS stops a network attacker who does not have the server key. The password hash slows guessing. None of these make a group member unable to copy a file, and none of them survive a hostile tracker.
+
+\chapter*{If they ask what the project is}
+\addcontentsline{toc}{chapter}{If they ask what the project is}
+
+Say this.
+
+\begin{quote}
+I built a peer-to-peer file sharing system in C++. One tracker keeps users, groups, and file metadata, and the file itself moves in 512\,KB pieces directly between clients. Login checks a slow password hash over TLS, the client verifies the server certificate, and a downloaded piece is accepted only if its SHA-1 matches the hash the uploader stored on the tracker before anyone else served that piece.
+\end{quote}
+
+If they nod and wait, add this.
+
+\begin{quote}
+I used one tracker instead of two so I would not have to keep two copies of membership consistent after a crash. The cost is that a tracker crash wipes discovery. Pieces are fetched rarest-first, up to four at a time, and a bad piece is dropped and tried from another peer. SHA-1 does not encrypt the file, and a group member who already has the key can still copy it.
+\end{quote}
+
+\end{document}

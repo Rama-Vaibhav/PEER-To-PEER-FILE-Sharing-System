@@ -2,6 +2,7 @@
 #define TRACKER_H
 
 #include <string>
+#include <vector>
 #include <unordered_map>
 #include <set>
 #include <mutex>
@@ -10,7 +11,7 @@
 // this struct will store all the basic meta data information related to the user
 struct User {
     std::string userId;
-    std::string passwordHash;  // SHA-256 hash of (salt + password) — NEVER store plaintext
+    std::string passwordHash;  // PBKDF2-HMAC-SHA256, hex. Never the password itself.
     std::string salt;          // per-user random salt (hex-encoded, 32 chars)
     std::string publicKeyPEM;  // RSA public key (PEM format)
     bool loggedIn = false;
@@ -28,6 +29,7 @@ struct FileInfo {
     std::unordered_map<int, std::set<std::string>> chunkToPeers;  // chunk to peerId {ip:port}
     std::unordered_map<std::string, std::set<int>> peerToChunks; // peerId {ip:port} to chunk 
     std::string fileShaHex;
+    std::vector<std::string> pieceShaHex; // SHA-1 of each piece, computed by the uploader
     std::string uploaderId;
     std::string fileSignature; // Signature of fileShaHex signed by uploader
 };
@@ -50,37 +52,28 @@ extern std::unordered_map<int, std::string> pendingChallenges; // socket fd -> c
 
 // Important functions for connection with the tracker and handling commands which we will receive from the tracker 
 void handleClientCommands(SSL* ssl);
-bool extractTrackerInfo(const std::string &tracker_info, int &trackerNumber, std::string &currTrackerIP, int &currTrackerPort);
+bool extractTrackerInfo(const std::string &tracker_info, std::string &currTrackerIP, int &currTrackerPort);
 int startTrackerServer(const std::string &ip, int port);
 
-// For tracker sync
-extern SSL* peerTrackerSSL;
-extern std::mutex peerSendMutex;
-void keepPeerConnected(std::string peerIP, int peerPort);
-bool connectToPeerTracker(const std::string &peerIP, int peerPort);
-void forwardToPeer(const std::string &message);
-void peerSyncListener();
-void applyCommand(const std::string &message, SSL* ssl, bool isSync, const std::string &verifiedIP = "");
+void applyCommand(const std::string &message, SSL* ssl, const std::string &verifiedIP = "");
 
 // Global file table: groupId -> (fileName -> FileInfo)
 extern std::mutex fileTableMutex;
 extern std::unordered_map<std::string, std::unordered_map<std::string, FileInfo>> fileTable;
 
 // functions related to the files 
-void handleDownload (std::string cmd, const std::string &message, SSL* ssl, bool isSync);
+void handleDownload (std::string cmd, const std::string &message, SSL* ssl);
 bool removePeerFromFile(const std::string& groupid, const std::string& fileName, const std::string& peerId);
 
 // Password hashing utilities (Fix 1)
 std::string generateSalt();
 std::string hashPassword(const std::string& password, const std::string& salt);
+bool passwordMatches(const std::string& password, const std::string& salt, const std::string& expectedHex);
 
-// TLS utilities (Fix 2)
+// TLS utilities
 extern SSL_CTX* g_serverSSLCtx;
-extern SSL_CTX* g_clientSSLCtx;
 void initOpenSSL();
 SSL_CTX* initServerSSLCtx(const std::string& certPath, const std::string& keyPath);
-SSL_CTX* initClientSSLCtx(const std::string& caPath);
 SSL* acceptSSL(SSL_CTX* ctx, int clientFd);
-SSL* connectSSL(SSL_CTX* ctx, int sockFd);
 
 #endif 

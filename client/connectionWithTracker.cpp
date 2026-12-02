@@ -13,7 +13,7 @@ using namespace std;
 /********************************************************************************************************
                 Function to read the tracker information from the tracker_info.txt file 
 ********************************************************************************************************/
-bool extractTrackerInfo(const string &tracker_info, string &trackerIP1, int &trackerPort1, string &trackerIP2, int &trackerPort2) {
+bool extractTrackerInfo(const string &tracker_info, string &trackerIP, int &trackerPort) {
     int fd = open(tracker_info.c_str(), O_RDONLY);
     if (fd < 0) {
         perror("open failed");
@@ -33,15 +33,13 @@ bool extractTrackerInfo(const string &tracker_info, string &trackerIP1, int &tra
 
     close(fd);
 
-    // Parse the file content into 2 IP + 2 port values
-    char ip1_c[64], ip2_c[64];
-    if (sscanf(buf, "%s %d %s %d", ip1_c, &trackerPort1, ip2_c, &trackerPort2) != 4) {
-        cerr << "Error parsing tracker info" << endl;
+    char ip_c[64];
+    if (sscanf(buf, "%63s %d", ip_c, &trackerPort) != 2) {
+        cerr << "Error parsing tracker info. Expected: <ip> <port>" << endl;
         return false;
     }
 
-    trackerIP1 = string(ip1_c);
-    trackerIP2 = string(ip2_c);
+    trackerIP = string(ip_c);
     return true;
 }
 
@@ -69,27 +67,22 @@ int tryConnectingWithTracker(const string &trackerIp, int trackerPort) {
     return -1;  // failed to connect to this tracker
 }
 
-int connectToTracker(const string &trackerIP1, int trackerPort1, const string &trackerIP2, int trackerPort2) {
-    // Always try tracker1 first (it may have recovered)
-    int trackerSocket = tryConnectingWithTracker(trackerIP1, trackerPort1);
+int connectToTracker(const string &trackerIP, int trackerPort) {
+    int trackerSocket = tryConnectingWithTracker(trackerIP, trackerPort);
     if (trackerSocket >= 0) return trackerSocket;
 
-    // Fall back to tracker2
-    trackerSocket = tryConnectingWithTracker(trackerIP2, trackerPort2);
-    if (trackerSocket >= 0) return trackerSocket;
-
-    cerr << "\033[31mFailed to connect to any tracker!\033[0m" << endl;
+    cerr << "\033[31mFailed to connect to tracker at " << trackerIP << ":" << trackerPort << "\033[0m" << endl;
     return -1;
 }
 
 /********************************************************************************************************
     Connect to tracker and wrap in TLS — returns SSL* or nullptr on failure (Fix 2)
 ********************************************************************************************************/
-SSL* connectToTrackerSSL(const string &trackerIP1, int trackerPort1, const string &trackerIP2, int trackerPort2) {
-    int rawSock = connectToTracker(trackerIP1, trackerPort1, trackerIP2, trackerPort2);
+SSL* connectToTrackerSSL(const string &trackerIP, int trackerPort) {
+    int rawSock = connectToTracker(trackerIP, trackerPort);
     if (rawSock < 0) return nullptr;
 
-    SSL* ssl = connectSSL(g_clientSSLCtx, rawSock);
+    SSL* ssl = connectSSL(g_clientSSLCtx, rawSock, trackerIP);
     if (!ssl) {
         cerr << "\033[31m[TLS] SSL handshake failed with tracker\033[0m" << endl;
         close(rawSock);

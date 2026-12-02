@@ -1,6 +1,7 @@
 #include "tracker.h"
-#include <openssl/sha.h>
+#include <openssl/evp.h>
 #include <openssl/rand.h>
+#include <openssl/crypto.h>
 #include <sstream>
 #include <iomanip>
 #include <iostream>
@@ -22,15 +23,27 @@ string generateSalt() {
     return oss.str();
 }
 
-// Hash password with salt using SHA-256: SHA256(salt + password) → 64-char hex string
-string hashPassword(const string& password, const string& salt) {
-    string input = salt + password;
-    unsigned char md[SHA256_DIGEST_LENGTH];
-    SHA256(reinterpret_cast<const unsigned char*>(input.c_str()), input.size(), md);
+// 100000 iterations of PBKDF2-HMAC-SHA256. Slow on purpose.
+// The salt string is stored and used as the salt bytes. It is not a secret.
+static const int kPbkdf2Iterations = 100000;
 
+string hashPassword(const string& password, const string& salt) {
+    unsigned char out[32];
+    if (PKCS5_PBKDF2_HMAC(password.data(), (int)password.size(),
+                          reinterpret_cast<const unsigned char*>(salt.data()), (int)salt.size(),
+                          kPbkdf2Iterations, EVP_sha256(), sizeof(out), out) != 1) {
+        cerr << "[Security] PBKDF2 failed" << endl;
+        return "";
+    }
     ostringstream oss;
-    for (int i = 0; i < SHA256_DIGEST_LENGTH; ++i) {
-        oss << hex << setw(2) << setfill('0') << (int)md[i];
+    for (size_t i = 0; i < sizeof(out); ++i) {
+        oss << hex << setw(2) << setfill('0') << (int)out[i];
     }
     return oss.str();
+}
+
+bool passwordMatches(const string& password, const string& salt, const string& expectedHex) {
+    string got = hashPassword(password, salt);
+    if (got.empty() || got.size() != expectedHex.size()) return false;
+    return CRYPTO_memcmp(got.data(), expectedHex.data(), got.size()) == 0;
 }
