@@ -20,7 +20,7 @@ Repository: [https://github.com/Rama-Vaibhav/PEER-To-PEER-FILE-Sharing-System.gi
 
 ## 🏛️ Architecture
 
-![Architecture](architecture.png)
+![Architecture](docs/architecture-overview.png)
 
 The system consists of two primary components:
 

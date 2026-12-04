@@ -1,0 +1,133 @@
+\documentclass[10.5pt,a4paper]{scrartcl}
+\usepackage[margin=0.8in,bottom=0.85in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern,microtype,booktabs,tabularx,array,enumitem,tikz}
+\usetikzlibrary{positioning,arrows.meta}
+\usepackage[hidelinks,pdftitle={Secure P2P File Sharing System},pdfauthor={Chinta Phanirama Vaibhav}]{hyperref}
+\setlist{nosep,leftmargin=1.5em}
+\setlength{\parindent}{0pt}\setlength{\parskip}{0.5em}
+\renewcommand{\arraystretch}{1.2}
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+\RedeclareSectionCommand[beforeskip=-0.9em,afterskip=0.3em]{section}
+\RedeclareSectionCommand[beforeskip=-0.5em,afterskip=0.15em]{subsection}
+\newcommand{\code}[1]{\texttt{#1}}
+\begin{document}
+\begin{center}
+{\LARGE\bfseries\sffamily Secure Peer-to-Peer File Sharing System}\\[0.5em]
+Chinta Phanirama Vaibhav \textperiodcentered{} 2025201067 \textperiodcentered{} Advanced Operating Systems, IIIT Hyderabad\\
+December 2026
+\end{center}
+
+\section{Summary}
+This is a C++ system for sharing files inside groups. One \textbf{tracker} stores users, groups and file metadata. The files themselves move directly between \textbf{clients} in 512\,KB pieces, with up to four pieces downloading at once.
+
+All connections use TLS. Login sends the password over TLS, and the tracker checks it against a salted, deliberately slow hash. Pieces are also encrypted with a key that only group members can unlock. A piece is accepted only if its SHA-1 matches the hash the uploader registered with the tracker.
+
+On one Apple M4 machine, a 419\,MB file downloaded at 181\,MB/s with four workers and 58\,MB/s with one. Section~\ref{sec:defects} lists the known defects.
+
+\section{Architecture}
+\begin{center}
+\begin{tikzpicture}[box/.style={draw,rounded corners=2pt,align=center,minimum width=4.2cm,minimum height=1.15cm,font=\small},lab/.style={font=\footnotesize,align=center}]
+\node[box] (t) {\textbf{Tracker}\\users, groups, file metadata};
+\node[box,below left=1.4cm and 0.6cm of t] (a) {\textbf{Alice} (seeder)\\has the file};
+\node[box,below right=1.4cm and 0.6cm of t] (b) {\textbf{Bob} (downloader)\\wants the file};
+\draw[{Stealth}-{Stealth}] (a.north) -- node[lab,left=16pt]{commands and\\metadata (TLS)} (t.south west);
+\draw[{Stealth}-{Stealth}] (b.north) -- node[lab,right=16pt]{commands and\\metadata (TLS)} (t.south east);
+\draw[-{Stealth},thick] (a) -- node[lab,below=2pt]{file pieces (AES inside TLS)} (b);
+\end{tikzpicture}
+\end{center}
+
+\begin{itemize}
+\item \textbf{The tracker never handles file bytes}, so a large file does not slow it down. Its data is in memory only, so a restart loses every user, group and file listing.
+\item \textbf{Every client is also a server.} One thread reads commands and talks to the tracker. Another listens for other clients asking for pieces.
+\item \textbf{There is one tracker, not two.} The assignment asked for two synchronised trackers. One tracker avoids keeping two copies consistent, but if it stops, nobody can log in or find files.
+\end{itemize}
+
+\section{How it works}
+\subsection*{Register and log in}
+\begin{enumerate}
+\item \code{create user} makes an RSA-2048 key pair. The private key stays on the client, and the public key goes to the tracker.
+\item The tracker stores a random salt and a PBKDF2-HMAC-SHA256 hash of the password (100\,000 rounds), never the password.
+\item \code{login} sends the password over TLS. The tracker hashes it and compares in constant time. Five wrong passwords lock the account for five minutes.
+\end{enumerate}
+The RSA key is not used to log in. It unlocks group keys and signs uploads.
+
+\subsection*{Share the group key}
+\begin{enumerate}
+\item The group's creator generates a random AES-256 key and encrypts it with their own RSA public key.
+\item When the owner accepts a member, the owner's client encrypts the same key with that member's public key.
+\item The tracker stores only these encrypted copies, so it cannot read the group key.
+\end{enumerate}
+
+\subsection*{Upload}
+\begin{enumerate}
+\item The client computes a SHA-1 for each 512\,KB piece and for the whole file, and signs the whole-file hash with its RSA key.
+\item It sends the file name, size, hashes and signature to the tracker. The file stays on the client.
+\end{enumerate}
+
+\subsection*{Download}
+\begin{enumerate}
+\item The tracker checks group membership, then returns the piece hashes and the list of clients holding each piece.
+\item The client orders pieces \textbf{rarest first}, so a piece held by only one client is fetched before that client can leave.
+\item Up to four workers take pieces from the list. For each one, a worker opens a TLS connection, receives the encrypted piece, decrypts it and checks its SHA-1 against the tracker's copy. If the check fails, it tries the next client.
+\item Each worker writes with \code{pwrite} at \code{index * 512 KB}. Workers never share a file position, so writing needs no lock.
+\item The client checks the signature and the whole-file hash, then registers itself as another source for the file.
+\end{enumerate}
+
+\section{Security}
+\begin{tabularx}{\textwidth}{@{}L{3.2cm}L{5.4cm}Y@{}}
+\toprule
+Threat & Protection & Limit \\
+\midrule
+Someone reads or alters traffic & TLS 1.2 or later. The client checks the certificate against our CA and the address it dialled. & All peers share one certificate and its private key, so anyone with that key can impersonate any of them. \\
+Password guessing & Slow salted hash, and a lockout after five failures. & An attacker can lock someone else's account on purpose. \\
+A client sends bad data & Each piece must match the hash registered at upload. & A dishonest tracker could change the hashes. \\
+A non-member reads a file & Pieces are encrypted with the group key (AES-256-CBC, new random IV each time). & The key is not changed when someone leaves, so a former member can still decrypt. \\
+A client claims a false IP & The tracker takes the IP from the socket (\code{getpeername}). & The listening port still comes from the client. \\
+\bottomrule
+\end{tabularx}
+
+SHA-1 detects changes but does not hide data, and it has known collision attacks. SHA-256 would be the replacement. AES-GCM would be better than CBC because it also detects tampering by itself.
+
+\section{Threads and locks}
+\begin{itemize}
+\item \textbf{Tracker:} one thread accepts connections, and each connection gets its own thread. Separate mutexes protect users, groups, sessions and files.
+\item \textbf{Client:} one command thread, one listening thread, one thread per piece being served, and up to four download workers. Workers claim pieces through an atomic counter.
+\item \textbf{TCP is a byte stream}, so one read may return only part of a message. Piece transfers loop until every byte has arrived. Tracker commands do not, so a split command could be misread. A length prefix would fix that.
+\end{itemize}
+
+\section{Performance}
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Download workers & Time & Throughput & Speed-up \\
+\midrule
+1 & 7.22\,s & 58\,MB/s & 1.0$\times$ \\
+4 & 2.32\,s & 181\,MB/s & 3.1$\times$ \\
+\bottomrule
+\end{tabular}
+
+Median of three runs: a 419\,MB file (800 pieces), one seeder, all processes on one Apple M4 machine, no compiler optimisation. Time includes the final hash and signature checks. A real network would be slower. The runs ignored \code{SIGPIPE} to avoid defect~1 below.
+
+\section{Known defects}\label{sec:defects}
+Defects 1--8 were reproduced by running the program. Defects 9 and 10 were found by reading the code.
+
+\begin{tabularx}{\textwidth}{@{}rL{6.3cm}Y@{}}
+\toprule
+& What happens & Cause and fix \\
+\midrule
+1 & A large download sometimes kills the client (2 of 8 runs at 100\,MB). & It writes to a seeder that has already closed the connection, which raises \code{SIGPIPE}. Ignore that signal at start-up. \\
+2 & After one person downloads a file, the next person's download is rejected as badly signed. & Registering the new source replaces the recorded uploader, so the wrong public key is used. Set the uploader only once. \\
+3 & That rejected download still shows as complete, \code{[C]}. & It is marked complete before the final checks. Mark it afterwards. \\
+4 & The client hangs if a non-member tries to download. & The error reply lacks the \code{END} line the client waits for. Add it. \\
+5 & \code{create user} with a name already taken overwrites that user's private key, if it is stored on the same client. & The key is saved before the tracker replies. Save it only on success. \\
+6 & Anyone who can connect can replace a file's stored hash, without logging in. & \code{upload\_filehash} has no login or uploader check. Add both. \\
+7 & A group owner who logs out loses the group. If they were the only member, it is deleted. & Logout runs the same steps as leaving. Remove them from logout. \\
+8 & After a crash, logging in from a new port leaves the old address on record. & The reconnect path does not update the address. Update it. \\
+9 & Extra seeders do not share the load. & A seeder is chosen in turn for each piece, but workers ignore the choice and start with the first in the list. Use the choice. \\
+10 & One slow client can stall the tracker, and two requests could deadlock. & The session lock is held while a download reply is sent, and locks are taken in different orders. Release it early and use one order. \\
+\bottomrule
+\end{tabularx}
+
+\end{document}
